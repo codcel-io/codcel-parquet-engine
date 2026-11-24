@@ -4,6 +4,7 @@
 // This file is part of Codcel (https://codcel.io).
 // See LICENSE-MIT and LICENSE-APACHE in the project root.
 
+use crate::fast_lookup::MemoryTable;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
@@ -114,11 +115,14 @@ fn uncompressed_bytes(filename: &str) -> Option<u64> {
 /// otherwise list, open and decode its files again. Its rows keep their order in the files, so
 /// a query returns the same rows from it as from the files. Larger tables are queried from their
 /// files.
+///
+/// Returns the rows of a table read into memory, kept for answering lookups directly (see
+/// [`crate::fast_lookup`]).
 async fn register_table(
     ctx: &SessionContext,
     name: &str,
     filename: &str,
-) -> datafusion::error::Result<()> {
+) -> datafusion::error::Result<Option<MemoryTable>> {
     let max = memory_max_bytes();
     if max > 0 && uncompressed_bytes(filename).is_some_and(|bytes| bytes <= max) {
         let frame = ctx
@@ -132,13 +136,19 @@ async fn register_table(
             .into_iter()
             .flatten()
             .collect();
+        let memory = if crate::fast_lookup::enabled() {
+            MemoryTable::new(&schema, &batches)
+        } else {
+            None
+        };
         let table = MemTable::try_new(schema, vec![batches])?;
         ctx.register_table(name, Arc::new(table))?;
         crate::profile::add(&crate::profile::MEMORY_TABLES, 1);
-        return Ok(());
+        return Ok(memory);
     }
     ctx.register_parquet(name, filename, ParquetReadOptions::default())
-        .await
+        .await?;
+    Ok(None)
 }
 
 struct CacheEntry {
@@ -193,6 +203,8 @@ pub struct SqlCache {
     ctx: Mutex<SessionContext>,
     /// RwLock for registered_tables to allow concurrent reads
     registered_tables: RwLock<HashSet<String>>,
+    /// The tables read into memory, by name, for answering lookups without SQL.
+    memory_tables: std::sync::RwLock<HashMap<String, Arc<MemoryTable>>>,
 }
 
 impl SqlCache {
@@ -230,7 +242,88 @@ impl SqlCache {
             in_flight_timeout: Duration::new(in_flight_timeout_seconds, 0),
             ctx: Mutex::new(SessionContext::new()),
             registered_tables: RwLock::new(HashSet::new()),
+            memory_tables: std::sync::RwLock::new(HashMap::new()),
         }
+    }
+
+    /// The table `name` as read into memory, registering it first if needed, or `None` if it
+    /// is queried from its files (or cannot be registered: the SQL then reports why).
+    pub(crate) async fn memory_table(
+        &self,
+        name: &str,
+        filename: &str,
+    ) -> Option<Arc<MemoryTable>> {
+        if let Some(table) = self.cached_memory_table(name) {
+            return Some(table);
+        }
+        self.registered_context(name, filename).await.ok()?;
+        self.cached_memory_table(name)
+    }
+
+    /// The cached result of `sql_query`, if there is one.
+    pub(crate) async fn cached_result(&self, sql_query: &str) -> Option<Arc<Vec<RecordBatch>>> {
+        let cache = self.cached_results.read().await;
+        cache.get(sql_query).map(|entry| Arc::clone(&entry.result))
+    }
+
+    /// Caches `result` as the result of `sql_query`, as running it would.
+    pub(crate) async fn cache_result(&self, sql_query: &str, result: Arc<Vec<RecordBatch>>) {
+        let mut cache = self.cached_results.write().await;
+        cache.insert(
+            sql_query.to_string(),
+            CacheEntry {
+                result,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    fn cached_memory_table(&self, name: &str) -> Option<Arc<MemoryTable>> {
+        self.memory_tables
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// A clone of the session context, with the table `name` registered.
+    async fn registered_context(
+        &self,
+        name: &str,
+        filename: &str,
+    ) -> Result<SessionContext, QueryError> {
+        // Register the Parquet file only if not already registered
+        let needs_registration = {
+            let tables = self.registered_tables.read().await;
+            !tables.contains(name)
+        };
+
+        // Clone the context for query execution - this allows concurrent queries
+        // DataFusion's SessionContext is designed to be cloned; clones share the same
+        // catalog/schema state but can execute queries independently
+        let ctx_guard = self.ctx.lock().await;
+
+        if needs_registration {
+            // Double-check with write lock to avoid race condition
+            let mut tables = self.registered_tables.write().await;
+            if !tables.contains(name) {
+                match register_table(&ctx_guard, name, filename).await {
+                    Ok(memory) => {
+                        if let Some(memory) = memory {
+                            self.memory_tables
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .insert(name.to_string(), Arc::new(memory));
+                        }
+                    }
+                    Err(e) => return Err(QueryError::RegistrationError(e.to_string())),
+                }
+                tables.insert(name.to_string());
+            }
+        }
+
+        // Clone the context and immediately release the lock
+        Ok(ctx_guard.clone())
     }
 
     /// Executes a SQL query with caching and request coalescing.
@@ -309,6 +402,15 @@ impl SqlCache {
     /// Determine if this request should be a leader, follower, or cache hit.
     /// Uses atomic locking to prevent race conditions between cache check and in-flight registration.
     async fn determine_query_role(&self, sql_query: &str) -> QueryRole {
+        // Most queries are answered from the cache: check it first under a shared lock only, so
+        // they do not queue for the in_flight write lock.
+        {
+            let cache = self.cached_results.read().await;
+            if let Some(entry) = cache.get(sql_query) {
+                return QueryRole::CacheHit(Arc::clone(&entry.result));
+            }
+        }
+
         // Acquire in_flight write lock first - this ensures atomic check-then-register semantics
         // and prevents the race condition where a request could miss both the cache and in-flight
         // check, leading to duplicate query executions.
@@ -393,32 +495,7 @@ impl SqlCache {
         filename: &str,
         sql_query: &str,
     ) -> QueryResult {
-        // Register the Parquet file only if not already registered
-        let needs_registration = {
-            let tables = self.registered_tables.read().await;
-            !tables.contains(name)
-        };
-
-        // Clone the context for query execution - this allows concurrent queries
-        // DataFusion's SessionContext is designed to be cloned; clones share the same
-        // catalog/schema state but can execute queries independently
-        let ctx = {
-            let ctx_guard = self.ctx.lock().await;
-
-            if needs_registration {
-                // Double-check with write lock to avoid race condition
-                let mut tables = self.registered_tables.write().await;
-                if !tables.contains(name) {
-                    if let Err(e) = register_table(&ctx_guard, name, filename).await {
-                        return Err(QueryError::RegistrationError(e.to_string()));
-                    }
-                    tables.insert(name.to_string());
-                }
-            }
-
-            // Clone the context and immediately release the lock
-            ctx_guard.clone()
-        };
+        let ctx = self.registered_context(name, filename).await?;
 
         // Run the query on the cloned context - all locks released
         match ctx.sql(sql_query).await {

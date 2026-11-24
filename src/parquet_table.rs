@@ -4,6 +4,7 @@
 // This file is part of Codcel (https://codcel.io).
 // See LICENSE-MIT and LICENSE-APACHE in the project root.
 
+use crate::fast_lookup::{Bound, FastQuery, Literal};
 use crate::sql_cache::SqlCache;
 use async_trait::async_trait;
 use codcel_calculation_engine::input::Input;
@@ -574,14 +575,40 @@ impl ParquetTable {
         Ok(())
     }
 
+    /// Runs `sql_query`, or, when `fast` stands for it and the table is in memory, answers it
+    /// without SQL (see [`crate::fast_lookup`]).
     async fn sql_query(
         &self,
         name: &str,
         filename: &str,
         sql_query: &str,
+        fast: Option<&FastQuery<'_>>,
     ) -> Result<Option<Arc<Vec<RecordBatch>>>, Box<dyn Error + Send + Sync>> {
         // Use read lock - SqlCache uses interior mutability for concurrent access
         let cache = self.sql_cache.read().await;
+        if let Some(fast) = fast.filter(|_| crate::fast_lookup::enabled()) {
+            if !crate::fast_lookup::verify() {
+                if let Some(result) = cache.cached_result(sql_query).await {
+                    crate::profile::add(&crate::profile::SQL_QUERIES, 1);
+                    crate::profile::add(&crate::profile::SQL_CACHE_HITS, 1);
+                    return Ok(Some(result));
+                }
+            }
+            if let Some(memory) = cache.memory_table(name, filename).await {
+                if let Some(batches) = memory.answer(fast) {
+                    crate::profile::add(&crate::profile::FAST_LOOKUPS, 1);
+                    if crate::fast_lookup::verify() {
+                        let expected = cache.sql_query(name, filename, sql_query).await;
+                        crate::fast_lookup::check(sql_query, fast, &batches, &expected);
+                    }
+                    // Cached as the SQL's result would be: a repeat of the query costs no more
+                    // than before.
+                    let result = Arc::new(batches);
+                    cache.cache_result(sql_query, Arc::clone(&result)).await;
+                    return Ok(Some(result));
+                }
+            }
+        }
         cache.sql_query(name, filename, sql_query).await
     }
 
@@ -590,8 +617,9 @@ impl ParquetTable {
         name: &str,
         filename: &str,
         sql_query: &str,
+        fast: Option<&FastQuery<'_>>,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        let batches_option = self.sql_query(name, filename, sql_query).await?;
+        let batches_option = self.sql_query(name, filename, sql_query, fast).await?;
 
         // Extract the value (assuming there is at least one row and one column in the result)
         if let Some(batches) = batches_option {
@@ -615,8 +643,9 @@ impl ParquetTable {
         name: &str,
         filename: &str,
         sql_query: &str,
+        fast: Option<&FastQuery<'_>>,
     ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
-        let batches_option = self.sql_query(name, filename, sql_query).await?;
+        let batches_option = self.sql_query(name, filename, sql_query, fast).await?;
 
         let estimated_capacity = batches_option
             .as_ref()
@@ -645,8 +674,9 @@ impl ParquetTable {
         name: &str,
         filename: &str,
         sql_query: &str,
+        fast: Option<&FastQuery<'_>>,
     ) -> Result<RowColumnValues, Box<dyn Error + Send + Sync>> {
-        let batches_option = self.sql_query(name, filename, sql_query).await?;
+        let batches_option = self.sql_query(name, filename, sql_query, fast).await?;
 
         let mut values_transposed: RowColumnValues = vec![];
 
@@ -678,7 +708,7 @@ impl ParquetTable {
         &self,
         sql_query: &str,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        self.sql_query_name_response(&self.name, &self.filename, sql_query)
+        self.sql_query_name_response(&self.name, &self.filename, sql_query, None)
             .await
     }
 
@@ -686,7 +716,7 @@ impl ParquetTable {
         &self,
         sql_query: &str,
     ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
-        self.sql_query_name_responses(&self.name, &self.filename, sql_query)
+        self.sql_query_name_responses(&self.name, &self.filename, sql_query, None)
             .await
     }
 
@@ -694,8 +724,59 @@ impl ParquetTable {
         &self,
         sql_query: &str,
     ) -> Result<RowColumnValues, Box<dyn Error + Send + Sync>> {
-        self.sql_query_name_area_responses(&self.name, &self.filename, sql_query)
+        self.sql_query_name_area_responses(&self.name, &self.filename, sql_query, None)
             .await
+    }
+
+    async fn fast_query_response(
+        &self,
+        sql_query: &str,
+        fast: Option<FastQuery<'_>>,
+    ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        self.sql_query_name_response(&self.name, &self.filename, sql_query, fast.as_ref())
+            .await
+    }
+
+    async fn fast_query_responses(
+        &self,
+        sql_query: &str,
+        fast: Option<FastQuery<'_>>,
+    ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
+        self.sql_query_name_responses(&self.name, &self.filename, sql_query, fast.as_ref())
+            .await
+    }
+
+    async fn fast_query_area_responses(
+        &self,
+        sql_query: &str,
+        fast: Option<FastQuery<'_>>,
+    ) -> Result<RowColumnValues, Box<dyn Error + Send + Sync>> {
+        self.sql_query_name_area_responses(&self.name, &self.filename, sql_query, fast.as_ref())
+            .await
+    }
+
+    /// The literal `search_value_column` writes into the SQL for `search_value` against
+    /// `search_column`, for answering the query without SQL; `None` where that is not certain.
+    fn fast_literal(
+        &self,
+        search_value: &str,
+        to_upper: bool,
+        decimal_separator: &str,
+        search_column: &str,
+    ) -> Option<(Literal, bool)> {
+        match self.column_types.get(search_column)? {
+            Some(LogicalType::String) | Some(LogicalType::Enum) | Some(LogicalType::Uuid) => {
+                if to_upper {
+                    Some((Literal::Text(search_value.to_uppercase()), true))
+                } else {
+                    Some((Literal::Text(search_value.to_string()), false))
+                }
+            }
+            _ => Some((
+                Literal::number(&search_value.replace(decimal_separator, "."))?,
+                false,
+            )),
+        }
     }
 
     async fn run_functions(
@@ -1108,6 +1189,8 @@ impl CodcelTable for ParquetTable {
 
         let range_lookup = range.unwrap_or(true);
 
+        let fast_literal =
+            self.fast_literal(lookup_value, true, &value_format.decimal_separator, "c1");
         let (lookup_value, lookup_value_column) =
             self.search_value_column(lookup_value, true, &value_format.decimal_separator, "c1")?;
         let sql_query = if range_lookup {
@@ -1115,8 +1198,29 @@ impl CodcelTable for ParquetTable {
         } else {
             format!("SELECT {result_column_index} FROM {} WHERE {lookup_value_column} = {lookup_value} LIMIT 1", self.name)
         };
+        let fast = fast_literal.map(|(literal, upper)| {
+            if range_lookup {
+                FastQuery::Nearest {
+                    columns: result_column_index,
+                    key: "c1",
+                    upper,
+                    literal,
+                    bound: Bound::AtMost,
+                    order: search_column_index,
+                    descending: true,
+                    by_id: false,
+                }
+            } else {
+                FastQuery::Equal {
+                    columns: result_column_index,
+                    key: "c1",
+                    upper,
+                    literal,
+                }
+            }
+        });
 
-        let value_result = self.sql_query_response(&sql_query).await;
+        let value_result = self.fast_query_response(&sql_query, fast).await;
 
         if let Some(result) =
             process_result(value_result, table_functions, input, value_format).await
@@ -1175,6 +1279,8 @@ impl CodcelTable for ParquetTable {
         let match_type = match_type.unwrap_or(1);
 
         if row == 0 {
+            let fast_literal =
+                self.fast_literal(match_value, true, &value_format.decimal_separator, column);
             let (match_value, match_column_value) = self.search_value_column(
                 match_value,
                 true,
@@ -1203,7 +1309,30 @@ impl CodcelTable for ParquetTable {
                 }
             };
 
-            if let Ok(result) = self.sql_query_response(&sql_query).await {
+            let fast = fast_literal.map(|(literal, upper)| match match_type {
+                0 => FastQuery::Equal {
+                    columns: "c0",
+                    key: column,
+                    upper,
+                    literal,
+                },
+                _ => FastQuery::Nearest {
+                    columns: "c0",
+                    key: column,
+                    upper,
+                    literal,
+                    bound: if match_type == -1 {
+                        Bound::AtLeast
+                    } else {
+                        Bound::AtMost
+                    },
+                    order: column,
+                    descending: match_type != -1,
+                    by_id: true,
+                },
+            });
+
+            if let Ok(result) = self.fast_query_response(&sql_query, fast).await {
                 return Ok(result);
             }
         } else {
@@ -1214,7 +1343,11 @@ impl CodcelTable for ParquetTable {
                 "SELECT {column} FROM {} WHERE c0 = {:} LIMIT 1",
                 self.name, row
             );
-            let value_result = self.sql_query_responses(&sql_query).await?;
+            let fast = FastQuery::ById {
+                columns: column,
+                id: i64::from(row),
+            };
+            let value_result = self.fast_query_responses(&sql_query, Some(fast)).await?;
             if let Ok(Some(result)) =
                 process_horizontal_match_results(&match_value, match_type, None, value_result)
             {
@@ -1269,14 +1402,15 @@ impl CodcelTable for ParquetTable {
             -1
         };
 
-        if row == 0 && column == 0 {
-            let sql_query = format!(
-                "SELECT {} FROM {}",
-                self.generate_column_string(),
-                self.name
-            );
+        let all_columns = self.generate_column_string();
 
-            let value_result = self.sql_query_area_responses(&sql_query).await;
+        if row == 0 && column == 0 {
+            let sql_query = format!("SELECT {} FROM {}", all_columns, self.name);
+            let fast = FastQuery::All {
+                columns: &all_columns,
+            };
+
+            let value_result = self.fast_query_area_responses(&sql_query, Some(fast)).await;
 
             if let Some(result) =
                 process_area_results(value_result, table_functions, input, value_format).await
@@ -1284,17 +1418,15 @@ impl CodcelTable for ParquetTable {
                 return Ok(result);
             }
         } else if row == 0 {
-            let sql_query = if column != -1 {
-                format!("SELECT c{:} FROM {}", column, self.name)
+            let columns = if column != -1 {
+                format!("c{:}", column)
             } else {
-                format!(
-                    "SELECT {} FROM {}",
-                    self.generate_column_string(),
-                    self.name
-                )
+                all_columns.clone()
             };
+            let sql_query = format!("SELECT {} FROM {}", columns, self.name);
+            let fast = FastQuery::All { columns: &columns };
 
-            let value_result = self.sql_query_responses(&sql_query).await;
+            let value_result = self.fast_query_responses(&sql_query, Some(fast)).await;
 
             if let Some(result) =
                 process_results(value_result, table_functions, input, value_format).await
@@ -1305,12 +1437,14 @@ impl CodcelTable for ParquetTable {
             if column == 0 {
                 let sql_query = format!(
                     "SELECT {} FROM {} WHERE c0 = {:} LIMIT 1",
-                    self.generate_column_string(),
-                    self.name,
-                    row
+                    all_columns, self.name, row
                 );
+                let fast = FastQuery::ById {
+                    columns: &all_columns,
+                    id: i64::from(row),
+                };
 
-                let value_result = self.sql_query_responses(&sql_query).await;
+                let value_result = self.fast_query_responses(&sql_query, Some(fast)).await;
 
                 if let Some(result) =
                     process_results(value_result, table_functions, input, value_format).await
@@ -1318,12 +1452,17 @@ impl CodcelTable for ParquetTable {
                     return Ok(result);
                 }
             } else {
+                let columns = format!("c{:}", column);
                 let sql_query = format!(
-                    "SELECT c{:} FROM {} WHERE c0 = {:} LIMIT 1",
-                    column, self.name, row
+                    "SELECT {} FROM {} WHERE c0 = {:} LIMIT 1",
+                    columns, self.name, row
                 );
+                let fast = FastQuery::ById {
+                    columns: &columns,
+                    id: i64::from(row),
+                };
 
-                let value_result = self.sql_query_response(&sql_query).await;
+                let value_result = self.fast_query_response(&sql_query, Some(fast)).await;
 
                 if let Some(result) =
                     process_result(value_result, table_functions, input, value_format).await
@@ -1336,12 +1475,14 @@ impl CodcelTable for ParquetTable {
             if number_rows > 1 {
                 let sql_query = format!(
                     "SELECT {} FROM {} WHERE c0 = {:} LIMIT 1",
-                    self.generate_column_string(),
-                    self.name,
-                    row
+                    all_columns, self.name, row
                 );
+                let fast = FastQuery::ById {
+                    columns: &all_columns,
+                    id: i64::from(row),
+                };
 
-                let value_result = self.sql_query_responses(&sql_query).await;
+                let value_result = self.fast_query_responses(&sql_query, Some(fast)).await;
 
                 if let Some(result) =
                     process_results(value_result, table_functions, input, value_format).await
@@ -1349,9 +1490,11 @@ impl CodcelTable for ParquetTable {
                     return Ok(result);
                 }
             } else {
-                let sql_query = format!("SELECT c{:} FROM {} LIMIT 1", row, self.name);
+                let columns = format!("c{:}", row);
+                let sql_query = format!("SELECT {} FROM {} LIMIT 1", columns, self.name);
+                let fast = FastQuery::First { columns: &columns };
 
-                let value_result = self.sql_query_response(&sql_query).await;
+                let value_result = self.fast_query_response(&sql_query, Some(fast)).await;
 
                 if let Some(result) =
                     process_result(value_result, table_functions, input, value_format).await
@@ -1878,7 +2021,7 @@ impl CodcelTable for ParquetTable {
                 select_expr, self.name, where_condition
             );
             let batches = self
-                .sql_query_name_area_responses(&self.name, &self.filename, &sql_query)
+                .sql_query_name_area_responses(&self.name, &self.filename, &sql_query, None)
                 .await?;
             // Aggregate returns a single row with single column
             if let Some(first_row) = batches.first() {
@@ -1954,7 +2097,7 @@ impl CodcelTable for ParquetTable {
             };
             let sql_query = format!("SELECT {} FROM {}", select_expr, self.name);
             let batches = self
-                .sql_query_name_area_responses(&self.name, &self.filename, &sql_query)
+                .sql_query_name_area_responses(&self.name, &self.filename, &sql_query, None)
                 .await?;
             if let Some(first_row) = batches.first() {
                 if let Some(val) = first_row.first() {

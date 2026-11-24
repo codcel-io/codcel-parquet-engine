@@ -20,6 +20,8 @@ pub static SQL_QUERIES: AtomicU64 = AtomicU64::new(0);
 pub static SQL_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 /// Tables read into memory.
 pub static MEMORY_TABLES: AtomicU64 = AtomicU64::new(0);
+/// Queries answered from a table in memory without SQL (see `fast_lookup`).
+pub static FAST_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 /// Nanoseconds spent planning and executing SQL queries in DataFusion.
 pub static SQL_EXEC_NANOS: AtomicU64 = AtomicU64::new(0);
 
@@ -36,6 +38,7 @@ pub fn take() -> Vec<(&'static str, u64)> {
         ("sql_queries", SQL_QUERIES.swap(0, Ordering::Relaxed)),
         ("sql_cache_hits", SQL_CACHE_HITS.swap(0, Ordering::Relaxed)),
         ("memory_tables", MEMORY_TABLES.swap(0, Ordering::Relaxed)),
+        ("fast_lookups", FAST_LOOKUPS.swap(0, Ordering::Relaxed)),
         (
             "sql_exec_ms",
             SQL_EXEC_NANOS.swap(0, Ordering::Relaxed) / 1_000_000,

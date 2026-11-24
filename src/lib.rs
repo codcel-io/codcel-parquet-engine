@@ -24,6 +24,7 @@
 //! - [`ParquetTable`]: The main entry point for working with Parquet-backed tables
 //! - [`parquet_table::RowColumnValues`]: Type alias for 2D result sets (rows of column values)
 
+mod fast_lookup;
 pub mod parquet_table;
 pub mod profile;
 mod sql_cache;
