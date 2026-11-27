@@ -942,22 +942,22 @@ async fn table_operations_snapshot() {
 const EXPECTED: &str = r#"
 === VLOOKUP ===
 numeric exact hit                            OK   F64(0.5)
-numeric exact miss                           ERR  VLOOKUP: Search value 2.30 does not exist at column c2 for table accel
+numeric exact miss                           ERR  #N/A VLOOKUP: Search value 2.30 does not exist at column c2 for table accel
 numeric range (<=)                           OK   F64(0.5)
 numeric range default arg                    OK   F64(2.0)
-numeric below minimum                        ERR  VLOOKUP: Search value 0.5 does not exist at column c2 for table accel
+numeric below minimum                        ERR  #N/A VLOOKUP: Search value 0.5 does not exist at column c2 for table accel
 multi-column result                          OK   F64(2.25)
 string exact                                 OK   String("M000")
 string case-insensitive                      OK   String("Convertible")
-string miss                                  ERR  VLOOKUP: Search value 'NONEXISTENT' does not exist at column c2 for table cars
+string miss                                  ERR  #N/A VLOOKUP: Search value 'NONEXISTENT' does not exist at column c2 for table cars
 sharded table                                OK   String("Porto")
 rejects sql injection in column              ERR  Invalid SQL identifier: 'c2; DROP TABLE x'. Identifiers must contain only alphanumeric characters and underscores, and start with a letter or underscore.
 rejects non-numeric on numeric col           ERR  Invalid numeric value: 'not-a-number'
-escapes quote in string literal              ERR  VLOOKUP: Search value 'O''BRIEN' does not exist at column c2 for table cars
+escapes quote in string literal              ERR  #N/A VLOOKUP: Search value 'O''BRIEN' does not exist at column c2 for table cars
 
 === MATCH ===
 exact (0)                                    OK   I32(10)
-exact miss                                   ERR  MATCH: Search value zzzz does not exist for table post and match type 0
+exact miss                                   ERR  #N/A MATCH: Search value zzzz does not exist for table post and match type 0
 largest <= (1)                               OK   I32(10)
 default match_type                           OK   I32(10)
 smallest >= (-1)                             OK   I32(10)
@@ -969,29 +969,29 @@ horizontal row search                        OK   I32(2)
 === INDEX ===
 row 1 column 2                               OK   String("Lisboa")
 row 5 last column                            OK   F64(1.48)
-column beyond end                            ERR  Index: Row 5 and column 7 position does not exist for table post
+column beyond end                            ERR  #REF! Index: Row 5 and column 7 position does not exist for table post
 whole row                                    OK   Vec[n=6; first=String("P0001"); last=F64(0.0)]
-row beyond end                               ERR  Index: Row 99999 and column 2 position does not exist for table post
+row beyond end                               ERR  #REF! Index: Row 99999 and column 2 position does not exist for table post
 row 0 (whole column)                         OK   Vec[n=500; first=String("Lisboa"); last=String("Braga")]
-negative row                                 ERR  Index: Row -3 and column 2 position does not exist for table post
+negative row                                 ERR  #REF! Index: Row -3 and column 2 position does not exist for table post
 row spanning shards                          OK   String("Porto")
 
 === HLOOKUP ===
 exact                                        OK   String("P0002")
 range                                        OK   String("P0003")
-miss                                         ERR  HLOOKUP: Search value nope does not exist at row 2 for table post
+miss                                         ERR  #N/A HLOOKUP: Search value nope does not exist at row 2 for table post
 
 === XLOOKUP ===
 match mode exact (0)                         OK   String("Porto")
 match mode next smallest (-1)                OK   String("Porto")
 match mode next largest (1)                  OK   String("Porto")
-wildcard mode (2)                            ERR  XSEARCH: Search value P001* does not exist for table post
+wildcard mode (2)                            ERR  #N/A XSEARCH: Search value P001* does not exist for table post
 search first                                 OK   String("P0001")
-search reverse                               ERR  XSEARCH: Search value Lisboa does not exist for table post
+search reverse                               ERR  #N/A XSEARCH: Search value Lisboa does not exist for table post
 binary first                                 OK   String("Porto")
 binary last                                  OK   String("Porto")
 if_not_found supplied                        OK   String("MISSING")
-miss without default                         ERR  XSEARCH: Search value zzz does not exist for table post
+miss without default                         ERR  #N/A XSEARCH: Search value zzz does not exist for table post
 multi-column result                          OK   Vec[n=2; first=String("Porto"); last=String("PORTO")]
 
 === LOOKUP ===
@@ -1002,9 +1002,9 @@ miss                                         OK   String("Braga")
 match mode exact                             OK   I32(10)
 match mode next smallest                     OK   I32(10)
 match mode next largest                      OK   I32(10)
-match mode wildcard                          ERR  XMATCH: Search value P001* does not exist for table post
-search reverse                               ERR  XMATCH: Search value Lisboa does not exist for table post
-miss                                         ERR  XMATCH: Search value zzz does not exist for table post
+match mode wildcard                          ERR  #N/A XMATCH: Search value P001* does not exist for table post
+search reverse                               ERR  #N/A XMATCH: Search value Lisboa does not exist for table post
+miss                                         ERR  #N/A XMATCH: Search value zzz does not exist for table post
 
 === FILTER ===
 equality                                     OK   Area[rows=125, cols=1; first=String("P0001"); last=String("P0497")]

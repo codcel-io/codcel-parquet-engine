@@ -1050,7 +1050,7 @@ fn process_horizontal_match_position(
         return Ok(Some(Value::I32((pos + 1) as i32)));
     }
 
-    Err("MATCH: Position not found".into())
+    Err("#N/A MATCH: Position not found".into())
 }
 
 fn process_horizontal_match_results(
@@ -1232,7 +1232,7 @@ impl CodcelTable for ParquetTable {
         // TODO, PERHAPS RAISE AN ERROR HERE
         //    Ok("".to_string())
         Err(format!(
-            "VLOOKUP: Search value {lookup_value} does not exist at column {:} for table {}",
+            "#N/A VLOOKUP: Search value {lookup_value} does not exist at column {:} for table {}",
             result_column_index, self.name
         )
         .into())
@@ -1359,7 +1359,7 @@ impl CodcelTable for ParquetTable {
         // TODO, PERHAPS RAISE AN ERROR HERE
         //    Ok("".to_string())
         Err(format!(
-            "MATCH: Search value {match_value} does not exist for table {} and match type {:}",
+            "#N/A MATCH: Search value {match_value} does not exist for table {} and match type {:}",
             self.name, match_type
         )
         .into())
@@ -1513,7 +1513,7 @@ impl CodcelTable for ParquetTable {
             "none".to_string()
         };
         Err(format!(
-            "Index: Row {:} and column {:} position does not exist for table {}",
+            "#REF! Index: Row {:} and column {:} position does not exist for table {}",
             row, col, self.name
         )
         .into())
@@ -1584,7 +1584,7 @@ impl CodcelTable for ParquetTable {
         // TODO, PERHAPS RAISE AN ERROR HERE
         //    Ok("".to_string())
         Err(format!(
-            "HLOOKUP: Search value {lookup_value} does not exist at row {:} for table {}",
+            "#N/A HLOOKUP: Search value {lookup_value} does not exist at row {:} for table {}",
             row_index, self.name
         )
         .into())
@@ -1713,7 +1713,7 @@ impl CodcelTable for ParquetTable {
             Ok(Value::String(not_found))
         } else {
             Err(format!(
-                "XSEARCH: Search value {lookup_value} does not exist for table {}",
+                "#N/A XSEARCH: Search value {lookup_value} does not exist for table {}",
                 self.name
             )
             .into())
@@ -1852,7 +1852,7 @@ impl CodcelTable for ParquetTable {
         // TODO, PERHAPS RAISE AN ERROR HERE
         //    Ok("".to_string())
         Err(format!(
-            "XMATCH: Search value {match_value} does not exist for table {}",
+            "#N/A XMATCH: Search value {match_value} does not exist for table {}",
             self.name
         )
         .into())
