@@ -8,6 +8,7 @@ use crate::fast_lookup::{Bound, FastQuery, Literal};
 use crate::sql_cache::SqlCache;
 use async_trait::async_trait;
 use codcel_calculation_engine::input::Input;
+use codcel_calculation_engine::lookup_reference_base::filter_no_match_error;
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
 use codcel_table_engine::codcel_table::CodcelTable;
@@ -1866,7 +1867,7 @@ impl CodcelTable for ParquetTable {
     /// # Arguments
     ///
     /// * `condition` - The filter condition to apply (e.g., column comparisons)
-    /// * `if_empty` - Value to return if no rows match. If empty string, returns `#CALC!`
+    /// * `if_empty` - Value to return if no rows match. If empty, the `#CALC!` error, as Excel does
     /// * `columns` - The column(s) to return (e.g., `"c1,c2,c3"`)
     /// * `table_functions` - Optional functions to apply to result values
     /// * `input` - Input context for function evaluation
@@ -1908,8 +1909,8 @@ impl CodcelTable for ParquetTable {
         {
             Ok(result)
         } else if if_empty.is_empty() {
-            // TODO: CHECK IF WE SHOULD RAISE AN ERROR HERE INSTEAD???
-            Ok(Value::String("#CALC!".to_string()))
+            // Excel: nothing matches and no if_empty is #CALC!
+            Err(filter_no_match_error())
         } else {
             Ok(Value::String(if_empty.to_string()))
         }
@@ -2044,7 +2045,8 @@ impl CodcelTable for ParquetTable {
         {
             Ok(result)
         } else if if_empty.is_empty() {
-            Ok(Value::String("#CALC!".to_string()))
+            // Excel: nothing matches and no if_empty is #CALC!
+            Err(filter_no_match_error())
         } else {
             Ok(Value::String(if_empty.to_string()))
         }
