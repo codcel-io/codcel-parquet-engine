@@ -418,7 +418,8 @@ fn texts<'a>(
 }
 
 /// The keys of `array`, or `None` for a type not compared here. Numbers are compared as `f64`
-/// with `total_cmp`, as Arrow's comparison kernels do; integers only when they convert exactly.
+/// with `total_cmp`, -0.0 read as 0.0 (DataFusion filters treat them as equal); integers only
+/// when they convert exactly.
 /// Upper-casing applies to text only (the SQL applies `UPPER` to text columns only).
 fn build_keys(array: &ArrayRef, upper: bool) -> Option<Keys> {
     if let Some(a) = array.as_any().downcast_ref::<StringViewArray>() {
@@ -433,7 +434,8 @@ fn build_keys(array: &ArrayRef, upper: bool) -> Option<Keys> {
     if upper {
         return None;
     }
-    numbers::<Float64Array, _>(array, |a, r| Some(a.value(r)))
+    // `+ 0.0` reads -0.0 as 0.0: DataFusion compares the two as equal.
+    numbers::<Float64Array, _>(array, |a, r| Some(a.value(r) + 0.0))
         .or_else(|| numbers::<Int64Array, _>(array, |a, r| exact(a.value(r) as f64)))
         .or_else(|| numbers::<Int32Array, _>(array, |a, r| Some(f64::from(a.value(r)))))
         .or_else(|| numbers::<Int16Array, _>(array, |a, r| Some(f64::from(a.value(r)))))
@@ -689,6 +691,12 @@ mod tests {
                 } else {
                     (Literal::number(value), key.to_string(), value.to_string())
                 };
+                // MATCH sorts numbers with -0.0 read as 0.0, as `ParquetTable::order_key` does.
+                let order_key = if text {
+                    key.to_string()
+                } else {
+                    format!("CASE WHEN {key} = 0 THEN 0 ELSE {key} END")
+                };
                 let Some(literal) = literal else {
                     continue;
                 };
@@ -720,7 +728,7 @@ mod tests {
                     }
                     // MATCH 1 and -1.
                     queries.push((
-                        format!("SELECT {columns} FROM t WHERE {key_sql} <= {value_sql} ORDER BY {key} DESC, c0 DESC LIMIT 1"),
+                        format!("SELECT {columns} FROM t WHERE {key_sql} <= {value_sql} ORDER BY {order_key} DESC, c0 DESC LIMIT 1"),
                         FastQuery::Nearest {
                             columns,
                             key,
@@ -733,7 +741,7 @@ mod tests {
                         },
                     ));
                     queries.push((
-                        format!("SELECT {columns} FROM t WHERE {key_sql} >= {value_sql} ORDER BY {key} ASC, c0 ASC LIMIT 1"),
+                        format!("SELECT {columns} FROM t WHERE {key_sql} >= {value_sql} ORDER BY {order_key} ASC, c0 ASC LIMIT 1"),
                         FastQuery::Nearest {
                             columns,
                             key,

@@ -352,8 +352,8 @@ fn push_values_transposed(
 fn logical_type_to_column_type(lt: &Option<LogicalType>) -> ColumnType {
     match lt {
         Some(LogicalType::String) => ColumnType::Text,
-        Some(LogicalType::Integer { bit_width, .. }) => {
-            if *bit_width <= 32 {
+        Some(LogicalType::Integer(int_type)) => {
+            if int_type.bit_width <= 32 {
                 ColumnType::Integer
             } else {
                 ColumnType::BigInt
@@ -506,6 +506,22 @@ impl ParquetTable {
         // If column type is unknown, escape as string to be safe
         let escaped_value = escape_sql_string(search_value);
         Ok((format!("'{}'", escaped_value), search_column.to_string()))
+    }
+
+    /// The ORDER BY expression for a MATCH tie-break on `column`.
+    ///
+    /// Excel has one zero, but a Parquet float column can hold both `0.0` and `-0.0`.
+    /// DataFusion sorts floats by total order (`-0.0` before `0.0`), which would make
+    /// the `c0` tie-break pick a different row for equal keys. Numeric columns are
+    /// sorted with `-0.0` read as `0.0`; the CASE keeps integer columns exact.
+    fn order_key(&self, column: &str) -> String {
+        match self.column_types.get(column) {
+            Some(Some(LogicalType::String))
+            | Some(Some(LogicalType::Enum))
+            | Some(Some(LogicalType::Uuid))
+            | None => column.to_string(),
+            Some(_) => format!("CASE WHEN {column} = 0 THEN 0 ELSE {column} END"),
+        }
     }
 
     fn open_file(&self) -> Result<File, Box<dyn Error + Send + Sync>> {
@@ -1289,9 +1305,10 @@ impl CodcelTable for ParquetTable {
                 column,
             )?;
             // VERTICAL COLUMN SEARCH
+            let order_key = self.order_key(column);
             let sql_query = match match_type {
                 -1 => {
-                    format!("SELECT c0 FROM {} WHERE {match_column_value} >= {match_value} ORDER BY {column} ASC, c0 ASC LIMIT 1", self.name)
+                    format!("SELECT c0 FROM {} WHERE {match_column_value} >= {match_value} ORDER BY {order_key} ASC, c0 ASC LIMIT 1", self.name)
                 }
                 0 => {
                     format!(
@@ -1300,7 +1317,7 @@ impl CodcelTable for ParquetTable {
                     )
                 }
                 1 => {
-                    format!("SELECT c0 FROM {} WHERE {match_column_value} <= {match_value} ORDER BY {column} DESC, c0 DESC LIMIT 1", self.name)
+                    format!("SELECT c0 FROM {} WHERE {match_column_value} <= {match_value} ORDER BY {order_key} DESC, c0 DESC LIMIT 1", self.name)
                 }
                 _ => {
                     return Err(format!(

@@ -2,7 +2,7 @@
 name = "codcel-parquet-engine"
 version = "0.1.11"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 authors = ["Codcel <support@codcel.io>"]
 description = "Excel lookups and filters implemented in Rust over Apache Parquet, powered by DataFusion — read-only, with SQL pushdown, query caching and request coalescing. Part of Codcel (codcel.io): Excel in, real code out."
 readme = "README.md"
@@ -29,15 +29,15 @@ targets = ["x86_64-unknown-linux-gnu"]
 [dependencies]
 codcel-calculation-engine = { git = "https://github.com/codcel-io/codcel-calculation-engine.git", branch = "pre-release-0.1.11" }
 codcel-table-engine = { git = "https://github.com/codcel-io/codcel-table-engine.git", branch = "pre-release-0.1.11" }
-async-trait = "0.1.91"
-datafusion = "54.1.0"
-tokio = { version = "1.53.1", features = ["sync", "time", "rt", "rt-multi-thread"] }
-log = "0.4.33"
-regex = "1.13.1"
+async-trait = "0.1.92"
+datafusion = "56.0.0"
+tokio = { version = "1.54.1", features = ["sync", "time", "rt", "rt-multi-thread"] }
+log = "0.4.35"
+regex = "1.13.2"
 once_cell = "1.21.4"
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 
 [lints.clippy]
 unwrap_used = "deny"
