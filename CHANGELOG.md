@@ -5,9 +5,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Changelog
 
-## 0.1.11 (unreleased)
+## 0.2.0 (unreleased)
 
-Requires `codcel-calculation-engine` 0.1.11.
+Requires `codcel-calculation-engine` 0.2.0 and `codcel-table-engine` 0.2.0.
 
 ### Changed
 
@@ -17,6 +17,13 @@ Requires `codcel-calculation-engine` 0.1.11.
 - Tables of up to 64 MB uncompressed are loaded into memory on first use and
   queried there, in their original row order.
   `CODCEL_PARQUET_MEMORY_MAX_BYTES` sets the limit in bytes; `0` turns it off.
+- The INDEX, MATCH and VLOOKUP queries on a table held in memory are answered
+  directly from its Arrow arrays, without DataFusion. A query whose answer could
+  differ from the SQL's still runs as SQL.
+- Table lookup errors have their Excel kind: a lookup that finds nothing is
+  `#N/A`, and a position outside the table is `#REF!`.
+- FILTER with no matching rows and no if_empty raises `#CALC!`, as the
+  calculation engine does, instead of returning the error's text.
 
 ### Added
 
