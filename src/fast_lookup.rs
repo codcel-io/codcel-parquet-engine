@@ -520,10 +520,6 @@ fn same_rows(a: &[RecordBatch], b: &[RecordBatch]) -> bool {
 
 /// With `CODCEL_PARQUET_VERIFY_FAST_LOOKUP=1`: panics unless `answer`, given without SQL for
 /// `sql_query`, holds the same rows as the SQL's `expected`.
-#[allow(
-    clippy::panic,
-    reason = "verification mode exists to stop at the first difference"
-)]
 pub(crate) fn check(
     sql_query: &str,
     query: &FastQuery<'_>,
@@ -534,11 +530,10 @@ pub(crate) fn check(
         Ok(Some(batches)) => same_rows(answer, batches),
         _ => false,
     };
-    if !same {
-        panic!(
-            "codcel-parquet-engine fast lookup differs from SQL\n  sql: {sql_query}\n  query: {query:?}\n  fast: {answer:?}\n  sql result: {expected:?}"
-        );
-    }
+    assert!(
+        same,
+        "codcel-parquet-engine fast lookup differs from SQL\n  sql: {sql_query}\n  query: {query:?}\n  fast: {answer:?}\n  sql result: {expected:?}"
+    );
 }
 
 #[cfg(test)]
