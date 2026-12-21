@@ -5,7 +5,13 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Changelog
 
-## 0.2.1 (unreleased)
+## 0.2.1 - 2026-12-21
+
+Requires `codcel-calculation-engine` 0.2.1 and `codcel-table-engine` 0.2.1.
+
+### Changed
+
+- Dependencies updated.
 
 ## 0.2.0 - 2026-12-13
 

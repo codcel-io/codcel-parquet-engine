@@ -35,7 +35,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-codcel-parquet-engine = "0.2.0"
+codcel-parquet-engine = "0.2.1"
 ```
 
 Initialize a table from a Parquet file:
