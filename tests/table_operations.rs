@@ -960,7 +960,7 @@ exact (0)                                    OK   I32(10)
 exact miss                                   ERR  #N/A MATCH: Search value zzzz does not exist for table post and match type 0
 largest <= (1)                               OK   I32(10)
 default match_type                           OK   I32(10)
-smallest >= (-1)                             OK   I32(10)
+smallest >= (-1)                             ERR  #N/A MATCH: Search value P0010 does not exist for table post and match type -1
 numeric column                               OK   I32(195)
 invalid match_type                           ERR  MATCH: The match_type must be -1, 0 or 1.  7 is not permitted
 sharded table                                OK   I32(250)
@@ -985,9 +985,9 @@ miss                                         ERR  #N/A HLOOKUP: Search value nop
 match mode exact (0)                         OK   String("Porto")
 match mode next smallest (-1)                OK   String("Porto")
 match mode next largest (1)                  OK   String("Porto")
-wildcard mode (2)                            ERR  #N/A XSEARCH: Search value P001* does not exist for table post
+wildcard mode (2)                            OK   String("Porto")
 search first                                 OK   String("P0001")
-search reverse                               ERR  #N/A XSEARCH: Search value Lisboa does not exist for table post
+search reverse                               OK   String("P0497")
 binary first                                 OK   String("Porto")
 binary last                                  OK   String("Porto")
 if_not_found supplied                        OK   String("MISSING")
@@ -1002,8 +1002,8 @@ miss                                         OK   String("Braga")
 match mode exact                             OK   I32(10)
 match mode next smallest                     OK   I32(10)
 match mode next largest                      OK   I32(10)
-match mode wildcard                          ERR  #N/A XMATCH: Search value P001* does not exist for table post
-search reverse                               ERR  #N/A XMATCH: Search value Lisboa does not exist for table post
+match mode wildcard                          OK   I32(10)
+search reverse                               OK   I32(497)
 miss                                         ERR  #N/A XMATCH: Search value zzz does not exist for table post
 
 === FILTER ===

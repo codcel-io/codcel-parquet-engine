@@ -7,31 +7,31 @@
 use crate::fast_lookup::{Bound, FastQuery, Literal};
 use crate::sql_cache::SqlCache;
 use async_trait::async_trait;
+use codcel_calculation_engine::array_base::unique;
 use codcel_calculation_engine::input::Input;
 use codcel_calculation_engine::lookup_reference_base::filter_no_match_error;
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
 use codcel_table_engine::codcel_table::CodcelTable;
 use codcel_table_engine::column_type::ColumnType;
-use codcel_table_engine::condition::Condition;
-use codcel_table_engine::searchable::{
-    find_exact_position, find_largest_position, find_smallest_position, Searchable,
-};
+use codcel_table_engine::condition::{number_in_text, Condition};
+use codcel_table_engine::row_match::{approximate_match_in_row, match_in_row, typed_value};
 use codcel_table_engine::sql_modifiers::{SqlAggregate, SqlModifiers};
 use codcel_table_engine::table_constants::{
-    X_MATCH_MODE_EXACT, X_MATCH_MODE_EXACT_NEXT_LARGEST, X_MATCH_MODE_EXACT_NEXT_SMALLEST,
-    X_MATCH_MODE_WILDCARD, X_SEARCH_MODE_BINARY_FIRST, X_SEARCH_MODE_BINARY_LAST,
-    X_SEARCH_MODE_FIRST, X_SEARCH_MODE_REVERSE,
+    like_pattern, BLANK_LOOKUP_VALUE, X_MATCH_MODE_EXACT, X_MATCH_MODE_EXACT_NEXT_LARGEST,
+    X_MATCH_MODE_EXACT_NEXT_SMALLEST, X_MATCH_MODE_WILDCARD, X_SEARCH_MODE_BINARY_FIRST,
+    X_SEARCH_MODE_BINARY_LAST, X_SEARCH_MODE_FIRST, X_SEARCH_MODE_REVERSE,
 };
-use codcel_table_engine::table_functions::TableFunctions;
+use codcel_table_engine::table_functions::{mixed_cell, typed_cell, TableFunctions};
 use datafusion::arrow::array::{
     Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray,
     UInt32Array, UInt64Array,
 };
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::parquet::basic::LogicalType;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
+use datafusion::parquet::basic::{LogicalType, Type as PhysicalType};
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::path::Path;
@@ -88,17 +88,14 @@ fn escape_sql_string(value: &str) -> String {
 }
 
 /// Build SQL clause fragments from SqlModifiers for Parquet/DataFusion queries.
-/// Returns (select_prefix, order_clause, limit_clause).
+/// Returns (order_clause, limit_clause).
+///
+/// UNIQUE is not in the query: `DISTINCT` gives rows in any order and compares text by case (see
+/// [`unique_rows`]). It comes before the limit, so the query then has no limit either.
 fn build_parquet_modifier_clauses(
     modifiers: &SqlModifiers,
     col_list: &[String],
-) -> (String, String, String) {
-    let select_prefix = if modifiers.distinct {
-        "DISTINCT ".to_string()
-    } else {
-        String::new()
-    };
-
+) -> (String, String) {
     let order_clause = if let Some(ref order) = modifiers.order_by {
         let parts: Vec<String> = order
             .iter()
@@ -108,7 +105,8 @@ fn build_parquet_modifier_clauses(
                 } else {
                     &col_list[0]
                 };
-                format!("{} {}", col, if desc { "DESC" } else { "ASC" })
+                // Excel sorts blank cells last either way.
+                format!("{} {} NULLS LAST", col, if desc { "DESC" } else { "ASC" })
             })
             .collect();
         format!(" ORDER BY {}", parts.join(", "))
@@ -116,13 +114,96 @@ fn build_parquet_modifier_clauses(
         String::new()
     };
 
-    let limit_clause = if let Some((limit, offset)) = modifiers.limit_offset {
+    let limit_clause = if modifiers.distinct {
+        String::new()
+    } else if let Some((limit, offset)) = modifiers.limit_offset {
         format!(" LIMIT {} OFFSET {}", limit, offset)
     } else {
         String::new()
     };
 
-    (select_prefix, order_clause, limit_clause)
+    (order_clause, limit_clause)
+}
+
+/// Applies the UNIQUE of `modifiers`, and the limit that follows it, to a query's result.
+fn unique_rows(
+    result: Value,
+    modifiers: &SqlModifiers,
+    value_format: &ValueFormat,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    if !modifiers.distinct {
+        return Ok(result);
+    }
+    let unique = unique(result, Value::None, Value::None, value_format)?;
+    Ok(match (unique, modifiers.limit_offset) {
+        (Value::AreaValue(rows), Some((limit, offset))) => {
+            Value::AreaValue(rows.into_iter().skip(offset).take(limit).collect())
+        }
+        (unique, _) => unique,
+    })
+}
+
+/// The SELECT expression for an aggregate over the columns `col_list`, of the rows a FILTER returns
+/// (`filtered`) or of the table itself.
+fn aggregate_select(
+    aggregate: &SqlAggregate,
+    col_list: &[String],
+    column_types: &HashMap<String, ColumnType>,
+    mixed_columns: &HashSet<String>,
+    filtered: bool,
+) -> String {
+    match aggregate {
+        SqlAggregate::Count => "COUNT(*)".to_string(),
+        // FILTER returns a blank cell as a value, which COUNTA counts.
+        SqlAggregate::CountA if filtered => format!("COUNT(*) * {}", col_list.len().max(1)),
+        SqlAggregate::CountA => col_list
+            .iter()
+            .map(|col| match column_types.get(col) {
+                // A blank text cell of a sheet is stored as an empty text.
+                Some(ColumnType::Text) => format!("COUNT(NULLIF({col}, ''))"),
+                _ => format!("COUNT({col})"),
+            })
+            .collect::<Vec<_>>()
+            .join(" + "),
+        SqlAggregate::CountNumbers => {
+            let counts: Vec<String> = col_list
+                .iter()
+                .filter_map(|col| match column_types.get(col) {
+                    _ if mixed_columns.contains(col) => {
+                        Some(format!("COUNT({})", number_in_text(col)))
+                    }
+                    // A column of numbers and text is stored as text.
+                    Some(ColumnType::Text) => Some(format!("COUNT(TRY_CAST({col} AS DOUBLE))")),
+                    Some(ColumnType::Boolean) => None,
+                    _ => Some(format!("COUNT({col})")),
+                })
+                .collect();
+            if counts.is_empty() {
+                "0".to_string()
+            } else {
+                counts.join(" + ")
+            }
+        }
+        _ => {
+            // Filter to numeric columns only, matching Excel behavior of ignoring text
+            let numeric_cols: Vec<String> = col_list
+                .iter()
+                .filter_map(|col| {
+                    if mixed_columns.contains(col) {
+                        return Some(number_in_text(col));
+                    }
+                    let is_numeric = column_types.get(col).is_some_and(|ct| ct.is_numeric());
+                    is_numeric.then(|| col.clone())
+                })
+                .collect();
+            if numeric_cols.is_empty() {
+                // No column of numbers: there is nothing to aggregate, and text cannot be.
+                format!("{}(CAST(NULL AS DOUBLE))", aggregate.sql_function())
+            } else {
+                aggregate.build_aggregate_select(&numeric_cols)
+            }
+        }
+    }
 }
 
 /// A 2D grid of values representing query results.
@@ -141,95 +222,67 @@ fn build_parquet_modifier_clauses(
 /// ```
 pub type RowColumnValues = Vec<Vec<Value>>;
 
-/// Extract a single value at a given index from an Arrow array column
-fn extract_value_at_index(column: &dyn Array, index: usize) -> Option<Value> {
-    if let Some(array) = column.as_any().downcast_ref::<StringViewArray>() {
-        Some(Value::String(String::from(array.value(index))))
-    } else if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
-        Some(Value::String(String::from(array.value(index))))
-    } else if let Some(array) = column.as_any().downcast_ref::<Int32Array>() {
-        Some(Value::I32(array.value(index)))
-    } else if let Some(array) = column.as_any().downcast_ref::<Float64Array>() {
-        Some(Value::F64(array.value(index)))
-    } else if let Some(array) = column.as_any().downcast_ref::<Int64Array>() {
-        Some(Value::F64(array.value(index) as f64))
-    } else if let Some(array) = column.as_any().downcast_ref::<UInt64Array>() {
-        Some(Value::F64(array.value(index) as f64))
+/// The value of each row of an Arrow array column, in order. A NULL is a blank cell, so that it
+/// keeps its place. `None` for a type that no table column or query result has.
+fn column_values(column: &dyn Array) -> Option<Vec<Value>> {
+    fn values<A, T>(array: A, value: impl Fn(T) -> Value) -> Option<Vec<Value>>
+    where
+        A: IntoIterator<Item = Option<T>>,
+    {
+        Some(
+            array
+                .into_iter()
+                .map(|cell| cell.map_or(Value::None, &value))
+                .collect(),
+        )
+    }
+
+    let text = |value: &str| Value::String(value.to_string());
+    let column = column.as_any();
+    if let Some(array) = column.downcast_ref::<StringViewArray>() {
+        values(array, text)
+    } else if let Some(array) = column.downcast_ref::<StringArray>() {
+        values(array, text)
+    } else if let Some(array) = column.downcast_ref::<Int32Array>() {
+        values(array, Value::I32)
+    } else if let Some(array) = column.downcast_ref::<Float64Array>() {
+        values(array, Value::F64)
+    } else if let Some(array) = column.downcast_ref::<UInt32Array>() {
+        values(array, |value| Value::I32(value as i32))
+    } else if let Some(array) = column.downcast_ref::<Int64Array>() {
+        values(array, |value| Value::F64(value as f64))
+    } else if let Some(array) = column.downcast_ref::<UInt64Array>() {
+        values(array, |value| Value::F64(value as f64))
+    } else if let Some(array) = column.downcast_ref::<BooleanArray>() {
+        values(array, Value::Bool)
     } else {
-        column
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .map(|array| Value::I32(array.value(index) as i32))
+        None
     }
 }
 
-/// Push all values from an Arrow array column into a Vec
-///
-/// For string arrays, this uses direct indexing with null bitmap check to avoid
-/// Option unwrapping overhead when the array has no nulls.
-fn push_all_values(column: &dyn Array, values: &mut Vec<Value>) {
-    if let Some(array) = column.as_any().downcast_ref::<StringViewArray>() {
-        // Check if array has no nulls - use direct indexing for better performance
-        if array.null_count() == 0 {
-            for i in 0..array.len() {
-                values.push(Value::String(String::from(array.value(i))));
+/// The metadata of a field that is a column of text with numbers or booleans in it, as the tables of
+/// Codcel's `T_` sheets have (`MIXED_COLUMN` in codcel-common).
+const MIXED_COLUMN: &str = "codcel.mixed";
+
+/// The value of each row of the columns of `batch`. The cells of `mixed_columns` get their types back.
+fn batch_values(batch: &RecordBatch, mixed_columns: &HashSet<String>) -> Vec<Vec<Value>> {
+    let schema = batch.schema();
+    batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            let values = column_values(column.as_ref()).unwrap_or_default();
+            if !mixed_columns.contains(field.name()) {
+                return values;
             }
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::String(String::from(value)));
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
-        if array.null_count() == 0 {
-            for i in 0..array.len() {
-                values.push(Value::String(String::from(array.value(i))));
-            }
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::String(String::from(value)));
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<Int32Array>() {
-        if array.null_count() == 0 {
-            values.extend(array.values().iter().map(|&v| Value::I32(v)));
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::I32(value));
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<Float64Array>() {
-        if array.null_count() == 0 {
-            values.extend(array.values().iter().map(|&v| Value::F64(v)));
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::F64(value));
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<UInt32Array>() {
-        if array.null_count() == 0 {
-            values.extend(array.values().iter().map(|&v| Value::I32(v as i32)));
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::I32(value as i32));
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<Int64Array>() {
-        if array.null_count() == 0 {
-            values.extend(array.values().iter().map(|&v| Value::F64(v as f64)));
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::F64(value as f64));
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<UInt64Array>() {
-        if array.null_count() == 0 {
-            values.extend(array.values().iter().map(|&v| Value::F64(v as f64)));
-        } else {
-            for value in array.iter().flatten() {
-                values.push(Value::F64(value as f64));
-            }
-        }
-    }
+            let typed = |value| match value {
+                Value::String(text) => mixed_cell(&text),
+                value => value,
+            };
+            values.into_iter().map(typed).collect()
+        })
+        .collect()
 }
 
 /// Push values from an Arrow array column into a transposed row structure
@@ -239,112 +292,13 @@ fn push_all_values(column: &dyn Array, values: &mut Vec<Value>) {
 /// per output partition of an aggregate), and each batch fills the block of rows that
 /// was reserved for it. Writing from index 0 for every batch would append later batches'
 /// values onto the first batch's rows instead.
-///
-/// For string arrays, this uses direct indexing with null bitmap check to avoid
-/// Option unwrapping overhead when the array has no nulls.
 fn push_values_transposed(
-    column: &dyn Array,
+    values: Vec<Value>,
     values_transposed: &mut RowColumnValues,
     row_offset: usize,
 ) {
-    let rows = &mut values_transposed[row_offset..];
-
-    if let Some(array) = column.as_any().downcast_ref::<StringViewArray>() {
-        if array.null_count() == 0 {
-            for (row_index, row) in rows.iter_mut().enumerate().take(array.len()) {
-                row.push(Value::String(String::from(array.value(row_index))));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::String(String::from(v)));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
-        if array.null_count() == 0 {
-            for (row_index, row) in rows.iter_mut().enumerate().take(array.len()) {
-                row.push(Value::String(String::from(array.value(row_index))));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::String(String::from(v)));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<Int32Array>() {
-        if array.null_count() == 0 {
-            for (row_index, &v) in array.values().iter().enumerate() {
-                rows[row_index].push(Value::I32(v));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::I32(v));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<Float64Array>() {
-        if array.null_count() == 0 {
-            for (row_index, &v) in array.values().iter().enumerate() {
-                rows[row_index].push(Value::F64(v));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::F64(v));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<UInt32Array>() {
-        if array.null_count() == 0 {
-            for (row_index, &v) in array.values().iter().enumerate() {
-                rows[row_index].push(Value::I32(v as i32));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::I32(v as i32));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<Int64Array>() {
-        if array.null_count() == 0 {
-            for (row_index, &v) in array.values().iter().enumerate() {
-                rows[row_index].push(Value::F64(v as f64));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::F64(v as f64));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<UInt64Array>() {
-        if array.null_count() == 0 {
-            for (row_index, &v) in array.values().iter().enumerate() {
-                rows[row_index].push(Value::F64(v as f64));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::F64(v as f64));
-                }
-            }
-        }
-    } else if let Some(array) = column.as_any().downcast_ref::<BooleanArray>() {
-        if array.null_count() == 0 {
-            for (row_index, row) in rows.iter_mut().enumerate().take(array.len()) {
-                row.push(Value::Bool(array.value(row_index)));
-            }
-        } else {
-            for (row_index, value) in array.iter().enumerate() {
-                if let Some(v) = value {
-                    rows[row_index].push(Value::Bool(v));
-                }
-            }
-        }
+    for (row, value) in values_transposed.iter_mut().skip(row_offset).zip(values) {
+        row.push(value);
     }
 }
 
@@ -399,6 +353,8 @@ pub struct ParquetTable {
     name: String,
     filename: String,
     column_types: HashMap<String, Option<LogicalType>>,
+    boolean_columns: HashSet<String>,
+    mixed_columns: HashSet<String>,
     abstract_column_types: OnceLock<HashMap<String, ColumnType>>,
     sql_cache: Arc<RwLock<SqlCache>>,
     column_count: i64,
@@ -444,6 +400,8 @@ impl ParquetTable {
             name,
             filename: filename.replace(".parquet", "_xyz*.parquet"),
             column_types,
+            boolean_columns: HashSet::new(),
+            mixed_columns: HashSet::new(),
             abstract_column_types: OnceLock::new(),
             sql_cache: Arc::new(RwLock::new(sql_cache)),
             column_count: 0,
@@ -461,7 +419,14 @@ impl ParquetTable {
         self.abstract_column_types.get_or_init(|| {
             self.column_types
                 .iter()
-                .map(|(k, v)| (k.clone(), logical_type_to_column_type(v)))
+                .map(|(k, v)| {
+                    let column_type = if self.boolean_columns.contains(k) {
+                        ColumnType::Boolean
+                    } else {
+                        logical_type_to_column_type(v)
+                    };
+                    (k.clone(), column_type)
+                })
                 .collect()
         })
     }
@@ -588,6 +553,22 @@ impl ParquetTable {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let metadata = parquet_metadata.file_metadata();
+        self.mixed_columns =
+            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())?
+                .fields()
+                .iter()
+                .filter(|field| field.metadata().contains_key(MIXED_COLUMN))
+                .map(|field| field.name().clone())
+                .collect();
+        // Booleans have no logical type.
+        self.boolean_columns = fields
+            .iter()
+            .filter(|field| {
+                field.is_primitive() && field.get_physical_type() == PhysicalType::BOOLEAN
+            })
+            .map(|field| field.name().to_string())
+            .collect();
 
         Ok(())
     }
@@ -641,10 +622,11 @@ impl ParquetTable {
         // Extract the value (assuming there is at least one row and one column in the result)
         if let Some(batches) = batches_option {
             if let Some(batch) = batches.first() {
-                if let Some(column) = batch.columns().first() {
-                    if let Some(value) = extract_value_at_index(column.as_ref(), 0) {
-                        return Ok(value);
-                    }
+                // One row at most, as these queries have LIMIT 1.
+                let row = batch.slice(0, batch.num_rows().min(1));
+                let first = batch_values(&row, &self.mixed_columns).into_iter().next();
+                if let Some(value) = first.and_then(|values| values.into_iter().next()) {
+                    return Ok(value);
                 }
             }
         }
@@ -673,9 +655,11 @@ impl ParquetTable {
         // Extract the values from all batches
         if let Some(batches) = batches_option {
             for batch in batches.iter() {
-                for column in batch.columns() {
-                    push_all_values(column.as_ref(), &mut values);
-                }
+                values.extend(
+                    batch_values(batch, &self.mixed_columns)
+                        .into_iter()
+                        .flatten(),
+                );
             }
         }
 
@@ -708,8 +692,8 @@ impl ParquetTable {
                 values_transposed
                     .resize_with(row_offset + row_count, || Vec::with_capacity(column_count));
 
-                for column in batch.columns().iter() {
-                    push_values_transposed(column.as_ref(), &mut values_transposed, row_offset);
+                for values in batch_values(batch, &self.mixed_columns) {
+                    push_values_transposed(values, &mut values_transposed, row_offset);
                 }
             }
         }
@@ -803,6 +787,9 @@ impl ParquetTable {
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
         if let Ok(val) = value.string(value_format) {
+            if let Some(typed) = typed_cell(&val) {
+                return Ok(typed);
+            }
             if let Some(stripped) = val.strip_prefix("*P*") {
                 // Parameterized table function: *P*template_name:const1:const2:...
                 if let Some(ref param_map) = table_functions.param_functions {
@@ -858,6 +845,95 @@ impl ParquetTable {
         result
     }
 
+    /// The 1-based row that an approximate MATCH, VLOOKUP or LOOKUP finds in `column`, whose cells
+    /// need not be sorted: match type 1, or -1 when `descending`. The outer `None` is for a type of
+    /// column that is not searched this way.
+    async fn approximate_row(
+        &self,
+        lookup_value: &str,
+        column: &str,
+        descending: bool,
+        value_format: &ValueFormat,
+    ) -> Result<Option<Option<i32>>, Box<dyn Error + Send + Sync>> {
+        validate_sql_identifier(column)?;
+        if self.boolean_columns.contains(column) {
+            return Ok(None);
+        }
+        let lookup_value = typed_value(lookup_value, &value_format.decimal_separator);
+        let cache = self.sql_cache.read().await;
+        let memory = if crate::fast_lookup::enabled() {
+            cache.memory_table(&self.name, &self.filename).await
+        } else {
+            None
+        };
+        let row = if let Some(memory) = memory {
+            memory.approximate(column, &lookup_value, descending)
+        } else {
+            let order = if self.has_positions() {
+                " ORDER BY c0"
+            } else {
+                ""
+            };
+            let sql_query = format!("SELECT {column} FROM {}{order}", self.name);
+            let batches = cache
+                .sql_query(&self.name, &self.filename, &sql_query)
+                .await?;
+            batches.map_or(Some(None), |batches| {
+                crate::fast_lookup::approximate_row_in(&batches, &lookup_value, descending)
+            })
+        };
+        row.map(|row| row.map(|row| i32::try_from(row + 1)).transpose())
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Whether the table has the position column `c0`.
+    fn has_positions(&self) -> bool {
+        self.column_types.contains_key("c0")
+    }
+
+    /// The cells of `columns` in a row (1-based), run through the table's functions.
+    async fn cells_of_row(
+        &self,
+        columns: &str,
+        row: i32,
+        table_functions: &TableFunctions,
+        input: &Input,
+        value_format: &ValueFormat,
+    ) -> Option<Value> {
+        let (sql_query, fast) = if self.has_positions() {
+            let id = i64::from(row);
+            (
+                format!(
+                    "SELECT {columns} FROM {} WHERE c0 = {id} LIMIT 1",
+                    self.name
+                ),
+                Some(FastQuery::ById { columns, id }),
+            )
+        } else {
+            (
+                self.last_row_query(columns, &format!("row_position = {row}")),
+                None,
+            )
+        };
+        if columns.contains(',') {
+            let cells = self.fast_query_responses(&sql_query, fast).await;
+            process_results(cells, table_functions, input, value_format).await
+        } else {
+            let cell = self.fast_query_response(&sql_query, fast).await;
+            process_result(cell, table_functions, input, value_format).await
+        }
+    }
+
+    /// The last row of the table, in its own order, where `condition` holds. Not every table has the
+    /// position column `c0`, so the rows are numbered as they are read.
+    fn last_row_query(&self, columns: &str, condition: &str) -> String {
+        format!(
+            "SELECT {columns} FROM (SELECT *, ROW_NUMBER() OVER () AS row_position FROM {}) WHERE {condition} ORDER BY row_position DESC LIMIT 1",
+            self.name
+        )
+    }
+
     fn x_search_query(
         &self,
         lookup_value: &str,
@@ -883,14 +959,61 @@ impl ParquetTable {
             X_SEARCH_MODE_FIRST
         };
 
-        let (lookup_value, search_column) = self.search_value_column(
-            lookup_value,
-            true,
-            &value_format.decimal_separator,
-            search_column,
-        )?;
+        if lookup_value == BLANK_LOOKUP_VALUE {
+            validate_sql_identifier(search_column)?;
+            let is_blank = format!("{search_column} IS NULL");
+            return Ok(if search_mode == X_SEARCH_MODE_REVERSE {
+                self.last_row_query(columns, &is_blank)
+            } else {
+                format!(
+                    "SELECT {columns} FROM {} WHERE {is_blank} LIMIT 1",
+                    self.name
+                )
+            });
+        }
+        let is_text = matches!(
+            self.column_types.get(search_column),
+            Some(Some(
+                LogicalType::String | LogicalType::Enum | LogicalType::Uuid
+            ))
+        );
+        // Only text has wildcards: a number is looked up as it is.
+        let match_mode = if match_mode == X_MATCH_MODE_WILDCARD && !is_text {
+            X_MATCH_MODE_EXACT
+        } else {
+            match_mode
+        };
+        let pattern = like_pattern(lookup_value);
+        let lookup_value = if match_mode == X_MATCH_MODE_WILDCARD {
+            pattern.as_str()
+        } else {
+            lookup_value
+        };
 
-        // TODO: This SQL logic needs better testing
+        let (lookup_value, search_column) = if self.boolean_columns.contains(search_column) {
+            validate_sql_identifier(search_column)?;
+            match lookup_value.to_lowercase().parse::<bool>() {
+                Ok(value) => (value.to_string(), search_column.to_string()),
+                Err(_) => return Ok(String::new()),
+            }
+        } else if self.column_types.contains_key(search_column)
+            && !is_text
+            && lookup_value
+                .replace(&value_format.decimal_separator, ".")
+                .parse::<f64>()
+                .map_or(true, |number| !number.is_finite())
+        {
+            // A column of numbers holds no text: the lookup finds nothing.
+            return Ok(String::new());
+        } else {
+            self.search_value_column(
+                lookup_value,
+                true,
+                &value_format.decimal_separator,
+                search_column,
+            )?
+        };
+
         let sql_query = match match_mode {
             X_MATCH_MODE_EXACT => {
                 match search_mode {
@@ -898,7 +1021,7 @@ impl ParquetTable {
                         format!("SELECT {columns} FROM {} WHERE {search_column} = {lookup_value} LIMIT 1", self.name)
                     }
                     X_SEARCH_MODE_REVERSE => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MAX(c1) FROM {} WHERE {search_column} = {lookup_value}) LIMIT 1;", self.name, self.name)
+                        self.last_row_query(columns, &format!("{search_column} = {lookup_value}"))
                     }
                     X_SEARCH_MODE_BINARY_FIRST => {
                         format!("SELECT {columns} FROM {} WHERE {search_column} = {lookup_value} ORDER BY {search_column} ASC LIMIT 1", self.name)
@@ -912,10 +1035,10 @@ impl ParquetTable {
             X_MATCH_MODE_EXACT_NEXT_LARGEST => {
                 match search_mode {
                     X_SEARCH_MODE_FIRST => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} >= {lookup_value} LIMIT 1", self.name)
+                        format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MIN({search_column}) FROM {} WHERE {search_column} >= {lookup_value}) LIMIT 1", self.name, self.name)
                     }
                     X_SEARCH_MODE_REVERSE => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MIN(c1) FROM {} WHERE {search_column} >= {lookup_value}) LIMIT 1;", self.name, self.name)
+                        self.last_row_query(columns, &format!("{search_column} = (SELECT MIN({search_column}) FROM {} WHERE {search_column} >= {lookup_value})", self.name))
                     }
                     X_SEARCH_MODE_BINARY_FIRST => {
                         format!("SELECT {columns} FROM {} WHERE {search_column} >= {lookup_value} ORDER BY {search_column} ASC LIMIT 1", self.name)
@@ -931,7 +1054,7 @@ impl ParquetTable {
                     format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value}) LIMIT 1;", self.name, self.name)
                 }
                 X_SEARCH_MODE_REVERSE => {
-                    format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value}) LIMIT 1;", self.name, self.name)
+                    self.last_row_query(columns, &format!("{search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value})", self.name))
                 }
                 X_SEARCH_MODE_BINARY_FIRST => {
                     format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value}) ORDER BY {search_column} ASC LIMIT 1", self.name, self.name)
@@ -941,26 +1064,21 @@ impl ParquetTable {
                 }
                 _ => "".to_string(),
             },
-            X_MATCH_MODE_WILDCARD => "".to_string(), /*match search_mode {
-            // TODO
-            _ => "".to_string()
-            }*/
+            X_MATCH_MODE_WILDCARD => {
+                let matches = format!("{search_column} LIKE {lookup_value}");
+                if search_mode == X_SEARCH_MODE_REVERSE {
+                    self.last_row_query(columns, &matches)
+                } else {
+                    format!(
+                        "SELECT {columns} FROM {} WHERE {matches} LIMIT 1",
+                        self.name
+                    )
+                }
+            }
             _ => "".to_string(),
         };
 
         Ok(sql_query)
-    }
-}
-
-fn search_value_pure(search_value: &str, to_upper: bool, decimal_separator: &str) -> String {
-    let search_value_f64 = search_value.replace(decimal_separator, ".");
-
-    if search_value_f64.parse::<f64>().is_ok() {
-        search_value_f64.to_string()
-    } else if to_upper {
-        search_value.to_uppercase()
-    } else {
-        search_value.to_string()
     }
 }
 
@@ -1033,134 +1151,6 @@ async fn process_result(
     None
 }
 
-fn process_horizontal_match_position(
-    collection: &mut dyn Searchable,
-    match_value: &str,
-    match_type: i32,
-    search_mode: i32,
-) -> Result<Option<Value>, Box<dyn Error + Send + Sync>> {
-    match search_mode {
-        -1 => {
-            collection.reverse_order();
-        }
-        2 => {
-            collection.sort_ascending();
-        }
-        -2 => {
-            collection.sort_descending();
-        }
-        _ => {}
-    }
-
-    let pos = match match_type {
-        -1 => find_smallest_position(collection, match_value),
-        0 => find_exact_position(collection, match_value),
-        1 => find_largest_position(collection, match_value),
-        2 => {
-            // TODO Wildcard match to implement for XMATCH
-            None
-        }
-        _ => None,
-    };
-
-    if let Some(pos) = pos {
-        return Ok(Some(Value::I32((pos + 1) as i32)));
-    }
-
-    Err("#N/A MATCH: Position not found".into())
-}
-
-fn process_horizontal_match_results(
-    match_value: &str,
-    match_type: i32,
-    search_mode: Option<i32>,
-    values: Vec<Value>,
-) -> Result<Option<Value>, Box<dyn Error + Send + Sync>> {
-    let search_mode = search_mode.unwrap_or(1);
-
-    // Check the types of all elements in a single pass
-    let (mut has_f64, mut has_i32, mut has_string) = (false, false, false);
-    for v in &values {
-        match v {
-            Value::F64(_) => has_f64 = true,
-            Value::I32(_) => has_i32 = true,
-            Value::String(_) => has_string = true,
-            _ => {}
-        }
-    }
-    let all_f64 = has_f64 && !has_i32 && !has_string;
-    let all_i32 = has_i32 && !has_f64 && !has_string;
-    let mixed_f64_i32 = (has_f64 || has_i32) && !has_string;
-    let contains_string = has_string;
-
-    if all_f64 {
-        // If all elements are f64, create Vec<f64>
-        let mut vals: Vec<f64> = values
-            .into_iter()
-            .map(|v| match v {
-                Value::F64(value) => value,
-                _ => unreachable!(),
-            })
-            .collect();
-        return process_horizontal_match_position(
-            &mut vals as &mut dyn Searchable,
-            match_value,
-            match_type,
-            search_mode,
-        );
-    } else if all_i32 {
-        // If all elements are i32, create Vec<i32>
-        let mut vals: Vec<i32> = values
-            .into_iter()
-            .map(|v| match v {
-                Value::I32(value) => value,
-                _ => unreachable!(),
-            })
-            .collect();
-        return process_horizontal_match_position(
-            &mut vals as &mut dyn Searchable,
-            match_value,
-            match_type,
-            search_mode,
-        );
-    } else if mixed_f64_i32 {
-        // If mixed f64 and i32, create Vec<f64> with all values as f64
-        let mut vals: Vec<f64> = values
-            .into_iter()
-            .map(|v| match v {
-                Value::F64(value) => value,
-                Value::I32(value) => value as f64,
-                _ => unreachable!(),
-            })
-            .collect();
-        return process_horizontal_match_position(
-            &mut vals as &mut dyn Searchable,
-            match_value,
-            match_type,
-            search_mode,
-        );
-    } else if contains_string {
-        // If it contains any String, create Vec<String> with all values
-        let mut vals: Vec<String> = values
-            .into_iter()
-            .map(|v| match v {
-                Value::F64(value) => value.to_string(),
-                Value::I32(value) => value.to_string(),
-                Value::String(value) => value,
-                _ => unreachable!(),
-            })
-            .collect();
-        return process_horizontal_match_position(
-            &mut vals as &mut dyn Searchable,
-            match_value,
-            match_type,
-            search_mode,
-        );
-    }
-
-    Ok(None)
-}
-
 #[async_trait]
 impl CodcelTable for ParquetTable {
     /// Performs a vertical lookup (VLOOKUP) on the table.
@@ -1205,6 +1195,29 @@ impl CodcelTable for ParquetTable {
         validate_column_list(search_column_index)?;
 
         let range_lookup = range.unwrap_or(true);
+        if range_lookup {
+            let found = self
+                .approximate_row(lookup_value, search_column_index, false, value_format)
+                .await?;
+            if let Some(row) = found {
+                let not_found = || {
+                    format!(
+                        "#N/A VLOOKUP: Search value {lookup_value} does not exist at column {result_column_index} for table {}",
+                        self.name
+                    )
+                };
+                return self
+                    .cells_of_row(
+                        result_column_index,
+                        row.ok_or_else(not_found)?,
+                        table_functions,
+                        input,
+                        value_format,
+                    )
+                    .await
+                    .ok_or_else(|| not_found().into());
+            }
+        }
 
         let fast_literal =
             self.fast_literal(lookup_value, true, &value_format.decimal_separator, "c1");
@@ -1295,7 +1308,29 @@ impl CodcelTable for ParquetTable {
 
         let match_type = match_type.unwrap_or(1);
 
+        if match_type == 0 && match_value.contains(['*', '?', '~']) {
+            // An exact MATCH takes wildcards, as an XMATCH with match mode 2 does.
+            let mode = Some(X_MATCH_MODE_WILDCARD);
+            return self
+                .x_match(match_value, mode, None, column, row, value_format)
+                .await;
+        }
+
         if row == 0 {
+            if matches!(match_type, 1 | -1) {
+                let found = self
+                    .approximate_row(match_value, column, match_type == -1, value_format)
+                    .await?;
+                if let Some(row) = found {
+                    return row.map(Value::I32).ok_or_else(|| {
+                        format!(
+                            "#N/A MATCH: Search value {match_value} does not exist for table {} and match type {match_type}",
+                            self.name
+                        )
+                        .into()
+                    });
+                }
+            }
             let fast_literal =
                 self.fast_literal(match_value, true, &value_format.decimal_separator, column);
             let (match_value, match_column_value) = self.search_value_column(
@@ -1356,20 +1391,30 @@ impl CodcelTable for ParquetTable {
         } else {
             // HORIZONTAL ROW SEARCH
             // row is a u32, so it's safe to use directly in the query
-            let match_value = search_value_pure(match_value, true, &value_format.decimal_separator);
+            // The range can go on after the table's last column, where the cells are blank.
+            let columns: Vec<&str> = column.split(',').map(str::trim).collect();
+            let in_table = columns
+                .iter()
+                .take_while(|name| self.column_types.contains_key(**name))
+                .count();
+            let column = columns[..in_table.max(1)].join(",");
             let sql_query = format!(
                 "SELECT {column} FROM {} WHERE c0 = {:} LIMIT 1",
                 self.name, row
             );
             let fast = FastQuery::ById {
-                columns: column,
+                columns: &column,
                 id: i64::from(row),
             };
-            let value_result = self.fast_query_responses(&sql_query, Some(fast)).await?;
-            if let Ok(Some(result)) =
-                process_horizontal_match_results(&match_value, match_type, None, value_result)
-            {
-                return Ok(result);
+            let mut value_result = self.fast_query_responses(&sql_query, Some(fast)).await?;
+            value_result.resize(columns.len(), Value::None);
+            let position = if match_type == 0 {
+                match_in_row(match_value, value_result, None, None, value_format)
+            } else {
+                approximate_match_in_row(match_value, value_result, match_type < 0, value_format)
+            };
+            if let Some(position) = position {
+                return Ok(Value::I32(position));
             }
         }
 
@@ -1574,7 +1619,7 @@ impl CodcelTable for ParquetTable {
         column: &str,
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        let range = range.unwrap_or_default();
+        let range = range.unwrap_or(true);
 
         let match_type = if range { Some(1) } else { Some(0) };
 
@@ -1582,17 +1627,18 @@ impl CodcelTable for ParquetTable {
             .match_table(lookup_value, match_type, column, 1, value_format)
             .await
         {
-            if let Ok(found_column) = value.i32(value_format) {
-                if let Ok(result) = self
-                    .index(
-                        row_index,
-                        Some(found_column),
-                        table_functions,
-                        input,
-                        value_format,
-                    )
-                    .await
-                {
+            // The position is one in `column`, whose first need not be the table's `c1`.
+            let position = usize::try_from(value.i32(value_format)?)?;
+            let found_column = column.split(',').nth(position.saturating_sub(1));
+            if let Some(found_column) = found_column {
+                let cell = self.cells_of_row(
+                    found_column.trim(),
+                    row_index,
+                    table_functions,
+                    input,
+                    value_format,
+                );
+                if let Some(result) = cell.await {
                     return Ok(result);
                 }
             }
@@ -1693,24 +1739,26 @@ impl CodcelTable for ParquetTable {
         } else {
             // HORIZONTAL SEARCH
             // row is a u32, so it's safe to use directly in the query
-            let match_mode = match_mode.unwrap_or_default();
-            let match_value =
-                search_value_pure(lookup_value, true, &value_format.decimal_separator);
             let sql_query = format!(
                 "SELECT {search_column} FROM {} WHERE c0 = {:} LIMIT 1",
                 self.name, row
             );
             let value_result = self.sql_query_responses(&sql_query).await?;
-            if let Ok(Some(result)) = process_horizontal_match_results(
-                &match_value,
+            if let Some(position) = match_in_row(
+                lookup_value,
+                value_result,
                 match_mode,
                 search_mode,
-                value_result,
+                value_format,
             ) {
-                // result.i32() returns a validated integer, safe to use in query
-                let col_index = result.i32(value_format)?;
-                let col_name = format!("c{}", col_index);
-                validate_sql_identifier(&col_name)?;
+                // The position is within the columns searched, which need not start at c1.
+                let position = usize::try_from(position)?;
+                let col_name = search_column
+                    .split(',')
+                    .nth(position.saturating_sub(1))
+                    .ok_or("#N/A XLOOKUP: Position not found")?
+                    .trim();
+                validate_sql_identifier(col_name)?;
                 let sql_query = format!(
                     "SELECT {} FROM {} WHERE c0 <> {:}",
                     col_name, self.name, row
@@ -1740,9 +1788,8 @@ impl CodcelTable for ParquetTable {
 
     /// Performs a standard lookup operation (LOOKUP function).
     ///
-    /// Searches for a value and returns a corresponding value from another column.
-    /// This is a simplified wrapper around `x_lookup` with match mode set to find
-    /// the largest value less than or equal to the lookup value.
+    /// Searches for the largest value less than or equal to the lookup value, as an approximate
+    /// `VLOOKUP` does, and returns the value of another column in its row.
     ///
     /// # Arguments
     ///
@@ -1772,15 +1819,38 @@ impl CodcelTable for ParquetTable {
         input: &Input,
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        // We are using x_lookup for lookup
+        validate_column_list(columns)?;
+        if row == 0 {
+            let found = self
+                .approximate_row(lookup_value, search_column, false, value_format)
+                .await?;
+            if let Some(row) = found {
+                let not_found = || {
+                    format!(
+                        "#N/A LOOKUP: Search value {lookup_value} does not exist for table {}",
+                        self.name
+                    )
+                };
+                return self
+                    .cells_of_row(
+                        columns,
+                        row.ok_or_else(not_found)?,
+                        table_functions,
+                        input,
+                        value_format,
+                    )
+                    .await
+                    .ok_or_else(|| not_found().into());
+            }
+        }
         self.x_lookup(
             lookup_value,
             search_column,
             columns,
             row,
             None,
-            Some(-1),
-            None,
+            Some(X_MATCH_MODE_EXACT_NEXT_SMALLEST),
+            Some(X_SEARCH_MODE_REVERSE),
             table_functions,
             input,
             value_format,
@@ -1849,20 +1919,19 @@ impl CodcelTable for ParquetTable {
             }
         } else {
             // row is a u32, so it's safe to use directly in the query
-            let match_mode = match_mode.unwrap_or_default();
-            let match_value = search_value_pure(match_value, true, &value_format.decimal_separator);
             let sql_query = format!(
                 "SELECT {column} FROM {} WHERE c0 = {:} LIMIT 1",
                 self.name, row
             );
             let value_result = self.sql_query_responses(&sql_query).await?;
-            if let Ok(Some(result)) = process_horizontal_match_results(
-                &match_value,
+            if let Some(position) = match_in_row(
+                match_value,
+                value_result,
                 match_mode,
                 search_mode,
-                value_result,
+                value_format,
             ) {
-                return Ok(result);
+                return Ok(Value::I32(position));
             }
         }
 
@@ -2009,31 +2078,17 @@ impl CodcelTable for ParquetTable {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let (select_prefix, order_clause, limit_clause) =
-            build_parquet_modifier_clauses(modifiers, &col_list);
+        let (order_clause, limit_clause) = build_parquet_modifier_clauses(modifiers, &col_list);
 
         // Aggregate query: returns a single scalar value
         if let Some(ref agg) = modifiers.aggregate {
-            let select_expr = if matches!(agg, SqlAggregate::Count | SqlAggregate::CountA) {
-                "COUNT(*)".to_string()
-            } else {
-                // Filter to numeric columns only, matching Excel behavior of ignoring text
-                let numeric_cols: Vec<String> = col_list
-                    .iter()
-                    .filter(|col| {
-                        abstract_column_types
-                            .get(*col)
-                            .is_some_and(|ct| ct.is_numeric())
-                    })
-                    .cloned()
-                    .collect();
-                if numeric_cols.is_empty() {
-                    // Fallback: use first column (preserves existing behavior)
-                    format!("{}({})", agg.sql_function(), col_list[0])
-                } else {
-                    agg.build_aggregate_select(&numeric_cols)
-                }
-            };
+            let select_expr = aggregate_select(
+                agg,
+                &col_list,
+                self.get_abstract_column_types(),
+                &self.mixed_columns,
+                true,
+            );
             let sql_query = format!(
                 "SELECT {} FROM {} WHERE {}",
                 select_expr, self.name, where_condition
@@ -2043,7 +2098,8 @@ impl CodcelTable for ParquetTable {
                 .await?;
             // Aggregate returns a single row with single column
             if let Some(first_row) = batches.first() {
-                if let Some(val) = first_row.first() {
+                // NULL: there was nothing to aggregate.
+                if let Some(val) = first_row.first().filter(|val| **val != Value::None) {
                     return Ok(val.clone());
                 }
             }
@@ -2052,7 +2108,7 @@ impl CodcelTable for ParquetTable {
 
         // Non-aggregate query with modifiers
         let sql_query = format!(
-            "SELECT {select_prefix}{columns} FROM {} WHERE {where_condition}{order_clause}{limit_clause}",
+            "SELECT {columns} FROM {} WHERE {where_condition}{order_clause}{limit_clause}",
             self.name
         );
 
@@ -2060,7 +2116,7 @@ impl CodcelTable for ParquetTable {
         if let Some(result) =
             process_area_results(value_result, table_functions, input, value_format).await
         {
-            Ok(result)
+            unique_rows(result, modifiers, value_format)
         } else if if_empty.is_empty() {
             // Excel: nothing matches and no if_empty is #CALC!
             Err(filter_no_match_error())
@@ -2090,44 +2146,32 @@ impl CodcelTable for ParquetTable {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let (select_prefix, order_clause, limit_clause) =
-            build_parquet_modifier_clauses(modifiers, &col_list);
+        let (order_clause, limit_clause) = build_parquet_modifier_clauses(modifiers, &col_list);
 
         // Aggregate query
         if let Some(ref agg) = modifiers.aggregate {
-            let select_expr = if matches!(agg, SqlAggregate::Count | SqlAggregate::CountA) {
-                "COUNT(*)".to_string()
-            } else {
-                let abstract_column_types = self.get_abstract_column_types();
-                let numeric_cols: Vec<String> = col_list
-                    .iter()
-                    .filter(|col| {
-                        abstract_column_types
-                            .get(*col)
-                            .is_some_and(|ct| ct.is_numeric())
-                    })
-                    .cloned()
-                    .collect();
-                if numeric_cols.is_empty() {
-                    format!("{}({})", agg.sql_function(), col_list[0])
-                } else {
-                    agg.build_aggregate_select(&numeric_cols)
-                }
-            };
+            let select_expr = aggregate_select(
+                agg,
+                &col_list,
+                self.get_abstract_column_types(),
+                &self.mixed_columns,
+                false,
+            );
             let sql_query = format!("SELECT {} FROM {}", select_expr, self.name);
             let batches = self
                 .sql_query_name_area_responses(&self.name, &self.filename, &sql_query, None)
                 .await?;
             if let Some(first_row) = batches.first() {
-                if let Some(val) = first_row.first() {
+                // NULL: there was nothing to aggregate.
+                if let Some(val) = first_row.first().filter(|val| **val != Value::None) {
                     return Ok(val.clone());
                 }
             }
-            return Ok(Value::F64(0.0));
+            return agg.of_no_numbers().unwrap_or(Ok(Value::F64(0.0)));
         }
 
         let sql_query = format!(
-            "SELECT {select_prefix}{columns} FROM {}{order_clause}{limit_clause}",
+            "SELECT {columns} FROM {}{order_clause}{limit_clause}",
             self.name
         );
 
@@ -2135,7 +2179,7 @@ impl CodcelTable for ParquetTable {
         if let Some(result) =
             process_area_results(value_result, table_functions, input, value_format).await
         {
-            Ok(result)
+            unique_rows(result, modifiers, value_format)
         } else {
             Err("ALL: No values found".into())
         }

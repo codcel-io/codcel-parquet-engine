@@ -7,6 +7,44 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ## 0.2.2 (unreleased)
 
+### Fixed
+
+- The numbers and booleans in a column of text are returned as what they are and are part of its totals, when the
+  Parquet file marks the column (field metadata `codcel.mixed`). They were text, and totals left them out.
+- `HLOOKUP` in a table that does not start in column A returned a cell from another
+  column.
+- A number or a boolean in a column of text is returned as what it is, not as text,
+  when it is marked (`typed_cell` in `codcel-table-engine`).
+- `MATCH`, `VLOOKUP` and `LOOKUP` without an exact match give Excel's result in a range
+  that is not sorted. They found the nearest value.
+- `MATCH` along a row that goes on after the table's last column has blank cells there.
+  It was an error.
+- `HLOOKUP` without its last argument finds the nearest value, not the exact one.
+- `MATCH` with match type 0 takes the wildcards `*` and `?` in text.
+- `SUM`, `AVERAGE`, `MIN` and `MAX` of a table's text columns: 0, or `#DIV/0!` for
+  `AVERAGE`. They were an error.
+- `COUNTA` of a table's text columns leaves out blank cells.
+- A blank (NULL) cell keeps its place in a row, is `Value::None` in every column
+  type and sorts last in both directions. In a column of numbers it was dropped,
+  which moved the cells after it.
+- `UNIQUE` gives the first of each row in the table's order and ignores the case
+  of text. The order was not fixed.
+- Boolean columns are read.
+- A lookup along a row with blank cells or booleans no longer panics.
+- `XLOOKUP` and `XMATCH` find a blank cell for a blank lookup value
+  (`BLANK_LOOKUP_VALUE`).
+- `XLOOKUP` and `XMATCH` searching last to first give the last match, and "next
+  larger" gives the nearest value. Along a row, the position is the cell's own.
+- `XLOOKUP` along a row works for columns that do not start at `c1`.
+- `XLOOKUP` and `XMATCH` along a row: "next smaller" and "next larger" were the
+  wrong way round, and wildcards gave not found.
+- `XLOOKUP` and `XMATCH` down a column find wildcards (match mode 2). They always
+  gave not found.
+- `XLOOKUP` and `XMATCH` with text for a column of numbers give not found, and
+  boolean columns can be searched. Both were an error.
+- `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` of a `FILTER` over several columns
+  ignore boolean columns, and `COUNTA` counts cells, not rows.
+
 ## 0.2.1 - 2026-12-21
 
 Requires `codcel-calculation-engine` 0.2.1 and `codcel-table-engine` 0.2.1.

@@ -23,6 +23,11 @@
 //! - `CODCEL_PARQUET_VERIFY_FAST_LOOKUP=1` also runs the SQL for every query answered here and
 //!   panics if the answers differ (for regression runs).
 
+use codcel_calculation_engine::lookup_and_reference::lookup_match::{
+    approximate_order, approximate_position,
+};
+use codcel_calculation_engine::value::Value;
+use codcel_table_engine::row_match::typed_value;
 use datafusion::arrow::array::{
     Array, ArrayRef, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray,
     StringArray, StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
@@ -300,6 +305,18 @@ impl MemoryTable {
         }
     }
 
+    /// The index of the row that an approximate lookup of `lookup_value` finds in `column`: see
+    /// [`approximate_row`].
+    pub(crate) fn approximate(
+        &self,
+        column: &str,
+        lookup_value: &Value,
+        descending: bool,
+    ) -> Option<Option<usize>> {
+        let keys = self.keys(column, false)?;
+        Some(approximate_row(&keys, lookup_value, descending))
+    }
+
     /// The columns named in `columns` (comma-separated), or `None` if one does not exist.
     fn project(&self, columns: &str) -> Option<RecordBatch> {
         let mut projections = self
@@ -340,6 +357,37 @@ impl MemoryTable {
             .or_insert_with(|| build_keys(self.batch.column(index), upper).map(Arc::new))
             .clone()
     }
+}
+
+/// The index of the row that an approximate MATCH, VLOOKUP or LOOKUP finds among `keys`, which need
+/// not be sorted: match type 1, or -1 when `descending`. Text that reads as a number is one, as a
+/// column with numbers and text stores its numbers as text.
+fn approximate_row(keys: &Keys, lookup_value: &Value, descending: bool) -> Option<usize> {
+    let cell = |row: usize| match keys {
+        Keys::Numbers(values) => values[row].map(Value::F64),
+        Keys::Texts(values) => values[row]
+            .as_ref()
+            .filter(|text| !text.is_empty())
+            .map(|text| typed_value(text, ".")),
+    };
+    let rows = match keys {
+        Keys::Numbers(values) => values.len(),
+        Keys::Texts(values) => values.len(),
+    };
+    approximate_position(rows, rows, descending, |row| {
+        approximate_order(&cell(row)?, lookup_value)
+    })
+}
+
+/// [`approximate_row`] in the only column of `batches`. `None` for a type not compared here.
+pub(crate) fn approximate_row_in(
+    batches: &[RecordBatch],
+    lookup_value: &Value,
+    descending: bool,
+) -> Option<Option<usize>> {
+    let columns = joined_columns(batches)?;
+    let keys = build_keys(columns.first()?, false)?;
+    Some(approximate_row(&keys, lookup_value, descending))
 }
 
 /// The positions of the rows by `c0`, when every `c0` is a distinct non-NULL integer.
