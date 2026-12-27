@@ -8,6 +8,7 @@ use crate::fast_lookup::{Bound, FastQuery, Literal};
 use crate::sql_cache::SqlCache;
 use async_trait::async_trait;
 use codcel_calculation_engine::array_base::unique;
+use codcel_calculation_engine::excel_error::ExcelError;
 use codcel_calculation_engine::input::Input;
 use codcel_calculation_engine::lookup_reference_base::filter_no_match_error;
 use codcel_calculation_engine::value::Value;
@@ -38,6 +39,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
+
+/// The value of a cell whose formula fails: its error, which only what uses the cell gives back.
+fn error_value(error: Box<dyn Error + Send + Sync>) -> Value {
+    Value::Error(ExcelError::from_err(error.as_ref()))
+}
 
 /// Matches `^[a-zA-Z_][a-zA-Z0-9_]*$` without a regex, so there is no fallible
 /// initialisation to unwrap in a `static`.
@@ -813,19 +819,15 @@ impl ParquetTable {
                     if let Some(fun) = param_map.get(template_name) {
                         // The same request: share what it has computed, or the function
                         // would compute every cell it reads again.
-                        if let Ok(result) =
-                            fun(Arc::new(input.clone_sharing_caches()), params).await
-                        {
-                            return Ok(result);
-                        }
+                        let result = fun(Arc::new(input.clone_sharing_caches()), params).await;
+                        return Ok(result.unwrap_or_else(error_value));
                     }
                 }
             } else if let Some(stripped) = val.strip_prefix("*F*") {
                 if let Some(ref table_functions_map) = table_functions.functions {
                     if let Some(fun) = table_functions_map.get(stripped) {
-                        if let Ok(result) = fun(Arc::new(input.clone_sharing_caches())).await {
-                            return Ok(result);
-                        }
+                        let result = fun(Arc::new(input.clone_sharing_caches())).await;
+                        return Ok(result.unwrap_or_else(error_value));
                     }
                 }
             }

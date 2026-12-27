@@ -9,6 +9,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- A cell whose formula fails is its error, such as `#DIV/0!`. `INDEX` and the lookups returned the
+  name of the formula's function as text.
 - The numbers and booleans in a column of text are returned as what they are and are part of its totals, when the
   Parquet file marks the column (field metadata `codcel.mixed`). They were text, and totals left them out.
 - `HLOOKUP` in a table that does not start in column A returned a cell from another
