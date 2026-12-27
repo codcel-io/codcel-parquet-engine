@@ -9,6 +9,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- A column whose cells are all text is compared as text when the Parquet file marks it (field metadata
+  `codcel.text`): the text `"7"` is not equal to the number 7, and totals leave it out, as in Excel.
 - A cell whose formula fails is its error, such as `#DIV/0!`. `INDEX` and the lookups returned the
   name of the formula's function as text.
 - The numbers and booleans in a column of text are returned as what they are and are part of its totals, when the

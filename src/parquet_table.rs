@@ -166,7 +166,9 @@ fn aggregate_select(
             .iter()
             .map(|col| match column_types.get(col) {
                 // A blank text cell of a sheet is stored as an empty text.
-                Some(ColumnType::Text) => format!("COUNT(NULLIF({col}, ''))"),
+                Some(column_type) if column_type.is_text() => {
+                    format!("COUNT(NULLIF({col}, ''))")
+                }
                 _ => format!("COUNT({col})"),
             })
             .collect::<Vec<_>>()
@@ -180,7 +182,7 @@ fn aggregate_select(
                     }
                     // A column of numbers and text is stored as text.
                     Some(ColumnType::Text) => Some(format!("COUNT(TRY_CAST({col} AS DOUBLE))")),
-                    Some(ColumnType::Boolean) => None,
+                    Some(ColumnType::Boolean | ColumnType::OnlyText) => None,
                     _ => Some(format!("COUNT({col})")),
                 })
                 .collect();
@@ -269,6 +271,9 @@ fn column_values(column: &dyn Array) -> Option<Vec<Value>> {
 /// The metadata of a field that is a column of text with numbers or booleans in it, as the tables of
 /// Codcel's `T_` sheets have (`MIXED_COLUMN` in codcel-common).
 const MIXED_COLUMN: &str = "codcel.mixed";
+
+/// The metadata of a field that is a column whose cells are all text (`TEXT_COLUMN` in codcel-common).
+const TEXT_COLUMN: &str = "codcel.text";
 
 /// The value of each row of the columns of `batch`. The cells of `mixed_columns` get their types back.
 fn batch_values(batch: &RecordBatch, mixed_columns: &HashSet<String>) -> Vec<Vec<Value>> {
@@ -361,6 +366,7 @@ pub struct ParquetTable {
     column_types: HashMap<String, Option<LogicalType>>,
     boolean_columns: HashSet<String>,
     mixed_columns: HashSet<String>,
+    text_columns: HashSet<String>,
     abstract_column_types: OnceLock<HashMap<String, ColumnType>>,
     sql_cache: Arc<RwLock<SqlCache>>,
     column_count: i64,
@@ -408,6 +414,7 @@ impl ParquetTable {
             column_types,
             boolean_columns: HashSet::new(),
             mixed_columns: HashSet::new(),
+            text_columns: HashSet::new(),
             abstract_column_types: OnceLock::new(),
             sql_cache: Arc::new(RwLock::new(sql_cache)),
             column_count: 0,
@@ -429,7 +436,12 @@ impl ParquetTable {
                     let column_type = if self.boolean_columns.contains(k) {
                         ColumnType::Boolean
                     } else {
-                        logical_type_to_column_type(v)
+                        match logical_type_to_column_type(v) {
+                            ColumnType::Text if self.text_columns.contains(k) => {
+                                ColumnType::OnlyText
+                            }
+                            column_type => column_type,
+                        }
                     };
                     (k.clone(), column_type)
                 })
@@ -560,13 +572,18 @@ impl ParquetTable {
             })
             .collect::<HashMap<_, _>>();
         let metadata = parquet_metadata.file_metadata();
-        self.mixed_columns =
-            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())?
+        let schema =
+            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())?;
+        let marked = |mark: &str| {
+            schema
                 .fields()
                 .iter()
-                .filter(|field| field.metadata().contains_key(MIXED_COLUMN))
+                .filter(|field| field.metadata().contains_key(mark))
                 .map(|field| field.name().clone())
-                .collect();
+                .collect::<HashSet<String>>()
+        };
+        self.mixed_columns = marked(MIXED_COLUMN);
+        self.text_columns = marked(TEXT_COLUMN);
         // Booleans have no logical type.
         self.boolean_columns = fields
             .iter()
@@ -1155,6 +1172,10 @@ async fn process_result(
 
 #[async_trait]
 impl CodcelTable for ParquetTable {
+    fn is_only_text(&self, column: &str) -> bool {
+        self.text_columns.contains(column)
+    }
+
     /// Performs a vertical lookup (VLOOKUP) on the table.
     ///
     /// Searches for a value in the first column and returns a value from the same row
