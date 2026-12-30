@@ -13,7 +13,9 @@
 //! A table with blank cells (NULLs), where Excel keeps each blank in its place, sorts it last and
 //! compares it as 0 or "".
 
-use codcel_calculation_engine::condition_base::{average_ifs, count_ifs, sum_ifs};
+use codcel_calculation_engine::condition_base::{
+    average_ifs, count_ifs, max_ifs, min_ifs, sum_ifs,
+};
 use codcel_calculation_engine::excel_error::{err_to_box, ExcelError};
 use codcel_calculation_engine::input::Input;
 use codcel_calculation_engine::value::Value;
@@ -707,7 +709,8 @@ async fn totals_by_value_are_those_of_the_cells() {
     let numbers = |result: Result<Value, Box<dyn Error + Send + Sync>>| -> Vec<String> {
         let number = |value: &Value| match value {
             Value::Error(error) => err_to_box(*error).to_string(),
-            value => value.f64(&format).unwrap().to_string(),
+            // 0 and -0 are the same number.
+            value => (value.f64(&format).unwrap() + 0.0).to_string(),
         };
         match result {
             Ok(Value::VecValue(results)) => results.iter().map(number).collect(),
@@ -800,6 +803,21 @@ async fn totals_by_value_are_those_of_the_cells() {
                     .collect();
                 let expected = numbers(average_ifs(amounts.clone(), pairs(&raw), false, &format));
                 assert_eq!(averages, expected, "AVERAGEIFS {name}");
+                // The least of a group with an error is the error, which its total has.
+                let extreme = |index: usize| {
+                    let cells = groups.iter().map(|group| {
+                        let is_error =
+                            matches!(group[last + 2], Value::F64(total) if total.is_nan());
+                        vec![group[if is_error { last + 2 } else { index }].clone()]
+                    });
+                    Value::AreaValue(cells.collect())
+                };
+                let least = numbers(min_ifs(extreme(last + 3), grouped.clone(), false, &format));
+                let expected = numbers(min_ifs(amounts.clone(), pairs(&raw), false, &format));
+                assert_eq!(least, expected, "MINIFS {name}");
+                let greatest = numbers(max_ifs(extreme(last + 4), grouped.clone(), false, &format));
+                let expected = numbers(max_ifs(amounts.clone(), pairs(&raw), false, &format));
+                assert_eq!(greatest, expected, "MAXIFS {name}");
             }
         }
     }
