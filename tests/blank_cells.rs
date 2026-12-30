@@ -13,6 +13,7 @@
 //! A table with blank cells (NULLs), where Excel keeps each blank in its place, sorts it last and
 //! compares it as 0 or "".
 
+use codcel_calculation_engine::condition_base::{count_if, sum_if};
 use codcel_calculation_engine::input::Input;
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
@@ -22,11 +23,14 @@ use codcel_table_engine::condition::{Condition, ConditionValue};
 use codcel_table_engine::sql_modifiers::{SqlAggregate, SqlModifiers};
 use codcel_table_engine::table_constants::BLANK_LOOKUP_VALUE;
 use codcel_table_engine::table_functions::TableFunctions;
-use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray, UInt32Array};
+use datafusion::arrow::array::{
+    ArrayRef, BooleanArray, Float64Array, Int32Array, StringArray, UInt32Array,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::ArrowWriter;
 use std::collections::HashMap;
+use std::error::Error;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -541,5 +545,210 @@ async fn a_condition_on_a_mixed_column_compares_by_type() {
         let case = format!("{operator} {value:?}");
         let found = filter(&table, compare("c2", operator, value)).await;
         assert_eq!(found.join(" "), rows, "{case}");
+    }
+}
+
+/// SUMIF and COUNTIF of the rows put together by value are those of the cells themselves.
+#[tokio::test]
+async fn totals_by_value_are_those_of_the_cells() {
+    let texts = [
+        Some("Bath"),
+        Some("BATH"),
+        Some("bath "),
+        Some("Bathwick"),
+        Some("a*b"),
+        Some("it's"),
+        Some("Zürich"),
+        Some("ZÜRICH"),
+        Some("7"),
+        Some("7.0"),
+        Some("007"),
+        Some("true"),
+        Some("*F*unknown"),
+        Some("*N*7"),
+        Some("50%"),
+        Some("#N/A"),
+        Some(""),
+        None,
+    ];
+    let numbers = [
+        Some(7.0),
+        Some(-3.5),
+        Some(0.0),
+        None,
+        Some(1e12),
+        Some(f64::NAN),
+        Some(7.0),
+        Some(12.25),
+        None,
+        Some(0.1),
+        Some(5.0),
+        Some(6.0),
+        Some(-0.0),
+        Some(8.0),
+        Some(9.0),
+        Some(10.0),
+        Some(11.0),
+        Some(13.0),
+    ];
+    let mixed = [
+        Some("7"),
+        Some("x"),
+        Some("true"),
+        Some(""),
+        Some("12.5"),
+        Some("007"),
+        None,
+        Some("X"),
+        Some("-1"),
+        Some("7"),
+        Some("false"),
+        Some("xy"),
+        Some("0"),
+        Some("y"),
+        Some("2"),
+        Some("3"),
+        Some("4"),
+        Some("5"),
+    ];
+    let marked = |name: &str, mark: &str| {
+        let metadata = HashMap::from([(mark.to_string(), "1".to_string())]);
+        Field::new(name, DataType::Utf8, true).with_metadata(metadata)
+    };
+    let schema = Schema::new(vec![
+        Field::new("c1", DataType::Utf8, true),
+        Field::new("c2", DataType::Float64, true),
+        Field::new("c3", DataType::Int32, true),
+        Field::new("c4", DataType::Boolean, true),
+        marked("c5", "codcel.mixed"),
+        marked("c6", "codcel.text"),
+        Field::new("c7", DataType::Float64, true),
+    ]);
+    let whole = numbers.map(|number| number.filter(|n| n.abs() < 1e6).map(|n| n as i32));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(texts.to_vec())),
+        Arc::new(Float64Array::from(numbers.to_vec())),
+        Arc::new(Int32Array::from(whole.to_vec())),
+        Arc::new(BooleanArray::from_iter(
+            (0..18).map(|n| (n % 3 != 0).then_some(n % 2 == 0)),
+        )),
+        Arc::new(StringArray::from(mixed.to_vec())),
+        Arc::new(StringArray::from(texts.to_vec())),
+        Arc::new(Float64Array::from_iter(
+            (0..18).map(|n| (n != 4).then(|| 2f64.powi(n))),
+        )),
+    ];
+    let table = {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("parquet-blank-cells");
+        std::fs::create_dir_all(&dir).unwrap();
+        open(&dir, "by_value", Arc::new(schema), columns).await
+    };
+    // As a generated project reads a cell.
+    let blank = |cell: Value| match cell {
+        Value::String(text) if text.is_empty() => Value::None,
+        cell if cell.is_none() => Value::None,
+        cell => cell,
+    };
+    let format = ValueFormat::default();
+    let (input, functions) = (Input::new("", format.clone()), TableFunctions::none());
+    let cells = |column: &'static str| {
+        let (table, input, functions, format) = (&table, &input, &functions, &format);
+        async move {
+            let cells = table
+                .select_all(column, functions, input, format)
+                .await
+                .unwrap();
+            let cells = cells.into_area_of_value().unwrap().into_iter();
+            Value::AreaValue(
+                cells
+                    .map(|row| row.into_iter().map(blank).collect())
+                    .collect(),
+            )
+        }
+    };
+    let amounts = cells("c7").await;
+    let mut conditions = vec![
+        Value::None,
+        Value::I32(7),
+        Value::Bool(true),
+        Value::F64(-3.5),
+    ];
+    conditions.push(Value::VecValue(vec![
+        Value::I32(7),
+        Value::String("Bath".to_string()),
+    ]));
+    for value in [
+        "",
+        "7",
+        "0",
+        "-3.5",
+        "Bath",
+        "bath*",
+        "*ATH*",
+        "?ath",
+        "a~*b",
+        "it's",
+        "zürich",
+        "ZÜ*",
+        "true",
+        "#N/A",
+        "50%",
+        "x",
+        "12.5",
+        "6.5",
+        "*",
+        "*F*unknown",
+    ] {
+        for operator in ["", "=", "<>", "<", "<=", ">", ">="] {
+            conditions.push(Value::String(format!("{operator}{value}")));
+        }
+    }
+    for column in ["c1", "c2", "c3", "c4", "c5", "c6"] {
+        let values = cells(column).await;
+        for condition in &conditions {
+            let groups = table
+                .totals_by_value(column, Some("c7"), condition, &functions, &input, &format)
+                .await
+                .unwrap()
+                .unwrap();
+            let part = |index: usize| {
+                Value::AreaValue(
+                    groups
+                        .iter()
+                        .map(|group| vec![blank(group[index].clone())])
+                        .collect(),
+                )
+            };
+            let text = |result: Result<Value, Box<dyn Error + Send + Sync>>| {
+                let number = |value: &Value| value.f64(&format).unwrap();
+                match result.unwrap() {
+                    Value::VecValue(results) => results.iter().map(number).collect(),
+                    result => vec![number(&result)],
+                }
+            };
+            let case = format!("{column} {condition:?}: {groups:?}");
+            assert_eq!(
+                text(sum_if(part(0), condition.clone(), part(1), false, &format)),
+                text(count_if(values.clone(), condition.clone(), &format)),
+                "COUNTIF {case}"
+            );
+            assert_eq!(
+                text(sum_if(part(0), condition.clone(), part(2), false, &format)),
+                text(sum_if(
+                    values.clone(),
+                    condition.clone(),
+                    amounts.clone(),
+                    false,
+                    &format
+                )),
+                "SUMIF {case}"
+            );
+        }
+    }
+    // Cells that a total skips, or that are its error, are for the caller to read.
+    for total in ["c1", "c4", "c5"] {
+        let any = Value::I32(1);
+        let groups = table.totals_by_value("c2", Some(total), &any, &functions, &input, &format);
+        assert!(groups.await.unwrap().is_none(), "{total}");
     }
 }

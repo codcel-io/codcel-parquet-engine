@@ -52,6 +52,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 - `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` of a `FILTER` over several columns
   ignore boolean columns, and `COUNTA` counts cells, not rows.
 
+### Added
+
+- `totals_by_value`, with which `SUMIF` and `COUNTIF` no longer read every cell of their columns.
+
 ## 0.2.1 - 2026-12-21
 
 Requires `codcel-calculation-engine` 0.2.1 and `codcel-table-engine` 0.2.1.
