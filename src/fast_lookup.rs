@@ -15,8 +15,8 @@
 //!
 //! A query is answered here only when its answer is certain to be the SQL's. Otherwise
 //! [`MemoryTable::answer`] returns `None` and the SQL runs as before: a column of a type not
-//! handled here, more than one row that the SQL could return (equal keys without an `ORDER BY`
-//! that separates them), a NULL where the SQL's ordering would matter, integers too large to
+//! handled here, more than one row that the SQL could return (equal keys that the `ORDER BY`
+//! does not separate), a NULL where the SQL's ordering would matter, integers too large to
 //! compare exactly as `f64`, and so on.
 //!
 //! - `CODCEL_PARQUET_FAST_LOOKUP=0` turns this off.
@@ -112,7 +112,7 @@ pub(crate) enum FastQuery<'a> {
     First { columns: &'a str },
     /// `SELECT {columns} FROM t WHERE c0 = {id} LIMIT 1`
     ById { columns: &'a str, id: i64 },
-    /// `SELECT {columns} FROM t WHERE [UPPER(]{key}[)] = {literal} LIMIT 1`
+    /// `SELECT {columns} FROM t WHERE [UPPER(]{key}[)] = {literal} ORDER BY c0 ASC LIMIT 1`
     Equal {
         columns: &'a str,
         key: &'a str,
@@ -229,14 +229,19 @@ impl MemoryTable {
                 literal,
             } => {
                 let keys = self.keys(key, *upper)?;
+                // Whether the rows are in the order of `c0`, so the first that matches is the one.
+                let in_order = matches!(self.row_of_id, Some(RowOfId::Contiguous { .. }));
                 let mut found: Option<usize> = None;
                 for row in 0..self.batch.num_rows() {
                     if compare(&keys, row, literal)? == Some(Ordering::Equal) {
                         if found.is_some() {
-                            // Several rows match, and LIMIT 1 without ORDER BY may return any.
+                            // Several rows match, and which has the lowest `c0` is not known here.
                             return None;
                         }
                         found = Some(row);
+                        if in_order {
+                            break;
+                        }
                     }
                 }
                 self.rows(columns, found)
@@ -745,7 +750,7 @@ mod tests {
                 };
                 for columns in ["c0", "c1", "c4"] {
                     queries.push((
-                        format!("SELECT {columns} FROM t WHERE {key_sql} = {value_sql} LIMIT 1"),
+                        format!("SELECT {columns} FROM t WHERE {key_sql} = {value_sql} ORDER BY c0 ASC LIMIT 1"),
                         FastQuery::Equal {
                             columns,
                             key,

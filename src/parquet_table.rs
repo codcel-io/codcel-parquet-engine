@@ -944,13 +944,31 @@ impl ParquetTable {
         }
     }
 
-    /// The last row of the table, in its own order, where `condition` holds. Not every table has the
-    /// position column `c0`, so the rows are numbered as they are read.
+    /// The first row of the table, in its own order, where `condition` holds. A table is read in
+    /// parallel, so without the order any of the rows could come first.
+    fn first_row_query(&self, columns: &str, condition: &str) -> String {
+        self.row_query(columns, condition, "ASC")
+    }
+
+    /// The last row of the table, in its own order, where `condition` holds.
     fn last_row_query(&self, columns: &str, condition: &str) -> String {
-        format!(
-            "SELECT {columns} FROM (SELECT *, ROW_NUMBER() OVER () AS row_position FROM {}) WHERE {condition} ORDER BY row_position DESC LIMIT 1",
-            self.name
-        )
+        self.row_query(columns, condition, "DESC")
+    }
+
+    /// Not every table has the position column `c0`. The rows of the others are numbered as they
+    /// are read.
+    fn row_query(&self, columns: &str, condition: &str, order: &str) -> String {
+        if self.has_positions() {
+            format!(
+                "SELECT {columns} FROM {} WHERE {condition} ORDER BY c0 {order} LIMIT 1",
+                self.name
+            )
+        } else {
+            format!(
+                "SELECT {columns} FROM (SELECT *, ROW_NUMBER() OVER () AS row_position FROM {}) WHERE {condition} ORDER BY row_position {order} LIMIT 1",
+                self.name
+            )
+        }
     }
 
     fn x_search_query(
@@ -984,10 +1002,7 @@ impl ParquetTable {
             return Ok(if search_mode == X_SEARCH_MODE_REVERSE {
                 self.last_row_query(columns, &is_blank)
             } else {
-                format!(
-                    "SELECT {columns} FROM {} WHERE {is_blank} LIMIT 1",
-                    self.name
-                )
+                self.first_row_query(columns, &is_blank)
             });
         }
         let is_text = matches!(
@@ -1036,17 +1051,13 @@ impl ParquetTable {
         let sql_query = match match_mode {
             X_MATCH_MODE_EXACT => {
                 match search_mode {
-                    X_SEARCH_MODE_FIRST => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} = {lookup_value} LIMIT 1", self.name)
+                    X_SEARCH_MODE_FIRST
+                    | X_SEARCH_MODE_BINARY_FIRST
+                    | X_SEARCH_MODE_BINARY_LAST => {
+                        self.first_row_query(columns, &format!("{search_column} = {lookup_value}"))
                     }
                     X_SEARCH_MODE_REVERSE => {
                         self.last_row_query(columns, &format!("{search_column} = {lookup_value}"))
-                    }
-                    X_SEARCH_MODE_BINARY_FIRST => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} = {lookup_value} ORDER BY {search_column} ASC LIMIT 1", self.name)
-                    }
-                    X_SEARCH_MODE_BINARY_LAST => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} = {lookup_value} ORDER BY {search_column} DESC LIMIT 1", self.name)
                     }
                     _ => "".to_string(),
                 }
@@ -1054,7 +1065,7 @@ impl ParquetTable {
             X_MATCH_MODE_EXACT_NEXT_LARGEST => {
                 match search_mode {
                     X_SEARCH_MODE_FIRST => {
-                        format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MIN({search_column}) FROM {} WHERE {search_column} >= {lookup_value}) LIMIT 1", self.name, self.name)
+                        self.first_row_query(columns, &format!("{search_column} = (SELECT MIN({search_column}) FROM {} WHERE {search_column} >= {lookup_value})", self.name))
                     }
                     X_SEARCH_MODE_REVERSE => {
                         self.last_row_query(columns, &format!("{search_column} = (SELECT MIN({search_column}) FROM {} WHERE {search_column} >= {lookup_value})", self.name))
@@ -1070,7 +1081,7 @@ impl ParquetTable {
             }
             X_MATCH_MODE_EXACT_NEXT_SMALLEST => match search_mode {
                 X_SEARCH_MODE_FIRST => {
-                    format!("SELECT {columns} FROM {} WHERE {search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value}) LIMIT 1;", self.name, self.name)
+                    self.first_row_query(columns, &format!("{search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value})", self.name))
                 }
                 X_SEARCH_MODE_REVERSE => {
                     self.last_row_query(columns, &format!("{search_column} = (SELECT MAX({search_column}) FROM {} WHERE {search_column} <= {lookup_value})", self.name))
@@ -1088,10 +1099,7 @@ impl ParquetTable {
                 if search_mode == X_SEARCH_MODE_REVERSE {
                     self.last_row_query(columns, &matches)
                 } else {
-                    format!(
-                        "SELECT {columns} FROM {} WHERE {matches} LIMIT 1",
-                        self.name
-                    )
+                    self.first_row_query(columns, &matches)
                 }
             }
             _ => "".to_string(),
@@ -1249,7 +1257,10 @@ impl CodcelTable for ParquetTable {
         let sql_query = if range_lookup {
             format!("SELECT {result_column_index} FROM {} WHERE {lookup_value_column} <= {lookup_value} ORDER BY {search_column_index} DESC LIMIT 1", self.name)
         } else {
-            format!("SELECT {result_column_index} FROM {} WHERE {lookup_value_column} = {lookup_value} LIMIT 1", self.name)
+            self.first_row_query(
+                result_column_index,
+                &format!("{lookup_value_column} = {lookup_value}"),
+            )
         };
         let fast = fast_literal.map(|(literal, upper)| {
             if range_lookup {
@@ -1368,12 +1379,7 @@ impl CodcelTable for ParquetTable {
                 -1 => {
                     format!("SELECT c0 FROM {} WHERE {match_column_value} >= {match_value} ORDER BY {order_key} ASC, c0 ASC LIMIT 1", self.name)
                 }
-                0 => {
-                    format!(
-                        "SELECT c0 FROM {} WHERE {match_column_value} = {match_value} LIMIT 1",
-                        self.name
-                    )
-                }
+                0 => self.first_row_query("c0", &format!("{match_column_value} = {match_value}")),
                 1 => {
                     format!("SELECT c0 FROM {} WHERE {match_column_value} <= {match_value} ORDER BY {order_key} DESC, c0 DESC LIMIT 1", self.name)
                 }

@@ -9,6 +9,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- `MATCH`, `VLOOKUP`, `XLOOKUP` and `XMATCH` find the first of several rows that match, as in Excel. In a
+  large table they could find any of them, and another one the next time. A search from last to first
+  now always finds the last one.
 - A column whose cells are all text is compared as text when the Parquet file marks it (field metadata
   `codcel.text`): the text `"7"` is not equal to the number 7, and totals leave it out, as in Excel.
 - A cell whose formula fails is its error, such as `#DIV/0!`. `INDEX` and the lookups returned the
