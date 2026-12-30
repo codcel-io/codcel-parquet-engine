@@ -24,7 +24,7 @@ use codcel_table_engine::table_constants::{
     X_SEARCH_MODE_BINARY_LAST, X_SEARCH_MODE_FIRST, X_SEARCH_MODE_REVERSE,
 };
 use codcel_table_engine::table_functions::{mixed_cell, typed_cell, TableFunctions};
-use codcel_table_engine::value_totals::totals_by_value_query;
+use codcel_table_engine::value_totals::{can_total_by, totals_by_value_query, ConditionColumn};
 use datafusion::arrow::array::{
     Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray,
     UInt32Array, UInt64Array,
@@ -2157,41 +2157,41 @@ impl CodcelTable for ParquetTable {
 
     async fn totals_by_value(
         &self,
-        column: &str,
+        columns: &[(&str, Vec<Value>)],
         total: Option<&str>,
-        condition: &Value,
         table_functions: &TableFunctions,
         input: &Input,
         value_format: &ValueFormat,
     ) -> Result<Option<Vec<Vec<Value>>>, Box<dyn Error + Send + Sync>> {
-        validate_sql_identifier(column)?;
         let column_types = self.get_abstract_column_types();
         // A cell of another type may be one to skip, or an error.
         let is_numeric =
             |column: &str| column_types.get(column).is_some_and(ColumnType::is_numeric);
-        let Some(column_type) = column_types.get(column).filter(|column_type| {
-            column_type.is_numeric()
-                || column_type.is_text()
-                || matches!(column_type, ColumnType::Boolean)
-        }) else {
-            return Ok(None);
-        };
         if total.is_some_and(|total| !is_numeric(total)) {
             return Ok(None);
         }
-        let sql_query = totals_by_value_query(
-            column,
-            column_type,
-            total,
-            &self.name,
-            condition,
-            value_format,
-        );
+        let mut condition_columns = Vec::with_capacity(columns.len());
+        for (name, conditions) in columns {
+            validate_sql_identifier(name)?;
+            let column_type = column_types.get(*name).filter(|kind| can_total_by(kind));
+            let Some(column_type) = column_type else {
+                return Ok(None);
+            };
+            condition_columns.push(ConditionColumn {
+                name: name.to_string(),
+                column_type,
+                conditions,
+            });
+        }
+        let sql_query = totals_by_value_query(&condition_columns, total, &self.name, value_format);
         // A table without rows, or a type of column that is not a number for the query.
         let Ok(mut totals) = self.sql_query_area_responses(&sql_query).await else {
             return Ok(None);
         };
-        for value in totals.iter_mut().filter_map(|row| row.first_mut()) {
+        for value in totals
+            .iter_mut()
+            .flat_map(|row| row.iter_mut().take(columns.len()))
+        {
             let cell = std::mem::replace(value, Value::None);
             *value =
                 ParquetTable::run_functions(cell, table_functions, input, value_format).await?;

@@ -13,7 +13,8 @@
 //! A table with blank cells (NULLs), where Excel keeps each blank in its place, sorts it last and
 //! compares it as 0 or "".
 
-use codcel_calculation_engine::condition_base::{count_if, sum_if};
+use codcel_calculation_engine::condition_base::{average_ifs, count_ifs, sum_ifs};
+use codcel_calculation_engine::excel_error::{err_to_box, ExcelError};
 use codcel_calculation_engine::input::Input;
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
@@ -666,7 +667,6 @@ async fn totals_by_value_are_those_of_the_cells() {
             )
         }
     };
-    let amounts = cells("c7").await;
     let mut conditions = vec![
         Value::None,
         Value::I32(7),
@@ -703,52 +703,110 @@ async fn totals_by_value_are_those_of_the_cells() {
             conditions.push(Value::String(format!("{operator}{value}")));
         }
     }
+    // The numbers of a result, one for each condition when there are several.
+    let numbers = |result: Result<Value, Box<dyn Error + Send + Sync>>| -> Vec<String> {
+        let number = |value: &Value| match value {
+            Value::Error(error) => err_to_box(*error).to_string(),
+            value => value.f64(&format).unwrap().to_string(),
+        };
+        match result {
+            Ok(Value::VecValue(results)) => results.iter().map(number).collect(),
+            Ok(result) => vec![number(&result)],
+            Err(error) => vec![error.to_string()],
+        }
+    };
+    let amounts = [("c7", cells("c7").await), ("c2", cells("c2").await)];
+    let mut ranges = Vec::new();
     for column in ["c1", "c2", "c3", "c4", "c5", "c6"] {
-        let values = cells(column).await;
-        for condition in &conditions {
-            let groups = table
-                .totals_by_value(column, Some("c7"), condition, &functions, &input, &format)
-                .await
+        ranges.push((column, cells(column).await));
+    }
+    // One condition, and two on the same column or on others.
+    let mut cases = Vec::new();
+    for (index, range) in ranges.iter().enumerate() {
+        for (place, condition) in conditions.iter().enumerate() {
+            cases.push(vec![(range, condition)]);
+            for (step, other) in [(7, index), (11, index + 1), (30, index + 3)] {
+                let other = &ranges[other % ranges.len()];
+                let second = &conditions[(place + step) % conditions.len()];
+                cases.push(vec![(range, condition), (other, second)]);
+            }
+        }
+    }
+    for case in cases {
+        let mut columns: Vec<(&str, Vec<Value>)> = Vec::new();
+        for ((column, _), condition) in &case {
+            match columns.iter_mut().find(|(name, _)| name == column) {
+                Some((_, conditions)) => conditions.push((*condition).clone()),
+                None => columns.push((*column, vec![(*condition).clone()])),
+            }
+        }
+        let any: Vec<(&str, Vec<Value>)> =
+            columns.iter().map(|(name, _)| (*name, vec![])).collect();
+        let pairs = |range: &dyn Fn(&str) -> Value| {
+            let pairs = case
+                .iter()
+                .flat_map(|((column, _), condition)| [range(column), (*condition).clone()]);
+            Value::VecValue(pairs.collect())
+        };
+        let raw = |name: &str| {
+            ranges
+                .iter()
+                .find(|(column, _)| *column == name)
                 .unwrap()
-                .unwrap();
-            let part = |index: usize| {
-                Value::AreaValue(
-                    groups
-                        .iter()
-                        .map(|group| vec![blank(group[index].clone())])
-                        .collect(),
-                )
-            };
-            let text = |result: Result<Value, Box<dyn Error + Send + Sync>>| {
-                let number = |value: &Value| value.f64(&format).unwrap();
-                match result.unwrap() {
-                    Value::VecValue(results) => results.iter().map(number).collect(),
-                    result => vec![number(&result)],
-                }
-            };
-            let case = format!("{column} {condition:?}: {groups:?}");
-            assert_eq!(
-                text(sum_if(part(0), condition.clone(), part(1), false, &format)),
-                text(count_if(values.clone(), condition.clone(), &format)),
-                "COUNTIF {case}"
-            );
-            assert_eq!(
-                text(sum_if(part(0), condition.clone(), part(2), false, &format)),
-                text(sum_if(
-                    values.clone(),
-                    condition.clone(),
-                    amounts.clone(),
-                    false,
-                    &format
-                )),
-                "SUMIF {case}"
-            );
+                .1
+                .clone()
+        };
+        for (total, amounts) in &amounts {
+            for columns in [&columns, &any] {
+                let groups = table
+                    .totals_by_value(columns, Some(total), &functions, &input, &format)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let part = |index: usize| {
+                    let cells = groups.iter().map(|group| vec![blank(group[index].clone())]);
+                    Value::AreaValue(cells.collect())
+                };
+                let last = columns.len();
+                let grouped = pairs(&|name| {
+                    part(
+                        columns
+                            .iter()
+                            .position(|(column, _)| *column == name)
+                            .unwrap(),
+                    )
+                });
+                let of = |index| numbers(sum_ifs(part(index), grouped.clone(), false, &format));
+                let conditions: Vec<_> = case.iter().map(|((column, _), c)| (column, c)).collect();
+                let name = format!("{total} for {conditions:?}: {groups:?}");
+                assert_eq!(
+                    of(last),
+                    numbers(count_ifs(pairs(&raw), &format)),
+                    "COUNTIFS {name}"
+                );
+                let sums = of(last + 2);
+                let expected = numbers(sum_ifs(amounts.clone(), pairs(&raw), false, &format));
+                assert_eq!(sums, expected, "SUMIFS {name}");
+                let averages: Vec<String> = sums
+                    .into_iter()
+                    .zip(of(last + 1))
+                    .map(
+                        |(sum, count)| match (sum.parse::<f64>(), count.parse::<f64>()) {
+                            (Ok(_), Ok(0.0)) => err_to_box(ExcelError::Div0).to_string(),
+                            (Ok(sum), Ok(count)) => (sum / count).to_string(),
+                            _ => sum,
+                        },
+                    )
+                    .collect();
+                let expected = numbers(average_ifs(amounts.clone(), pairs(&raw), false, &format));
+                assert_eq!(averages, expected, "AVERAGEIFS {name}");
+            }
         }
     }
     // Cells that a total skips, or that are its error, are for the caller to read.
     for total in ["c1", "c4", "c5"] {
-        let any = Value::I32(1);
-        let groups = table.totals_by_value("c2", Some(total), &any, &functions, &input, &format);
+        let any = [("c2", vec![])];
+        let groups = table.totals_by_value(&any, Some(total), &functions, &input, &format);
         assert!(groups.await.unwrap().is_none(), "{total}");
     }
 }

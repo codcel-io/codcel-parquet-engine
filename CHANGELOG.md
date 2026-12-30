@@ -54,7 +54,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Added
 
-- `totals_by_value`, with which `SUMIF` and `COUNTIF` no longer read every cell of their columns.
+- `totals_by_value`, with which `SUMIF`, `COUNTIF`, `AVERAGEIF`, `SUMIFS`, `COUNTIFS` and `AVERAGEIFS` no
+  longer read every cell of their columns.
 
 ## 0.2.1 - 2026-12-21
 
