@@ -1475,7 +1475,7 @@ impl CodcelTable for ParquetTable {
     /// # Returns
     ///
     /// - Single `Value` when both row and column are specified
-    /// - `Value::VecValue` when returning an entire row or column
+    /// - `Value::VecValue` when returning an entire row without a column, `Value::AreaValue` for column 0 and for an entire column
     /// - `Value::AreaValue` when both row and column are 0 (entire table)
     ///
     /// # Errors
@@ -1524,7 +1524,13 @@ impl CodcelTable for ParquetTable {
             if let Some(result) =
                 process_results(value_result, table_functions, input, value_format).await
             {
-                return Ok(result);
+                return Ok(match result {
+                    // Functions such as TAKE read a list as one row.
+                    Value::VecValue(cells) if column != -1 => {
+                        Value::AreaValue(cells.into_iter().map(|cell| vec![cell]).collect())
+                    }
+                    result => result,
+                });
             }
         } else if column != -1 {
             if column == 0 {
@@ -1542,7 +1548,10 @@ impl CodcelTable for ParquetTable {
                 if let Some(result) =
                     process_results(value_result, table_functions, input, value_format).await
                 {
-                    return Ok(result);
+                    return Ok(match result {
+                        Value::VecValue(cells) => Value::AreaValue(vec![cells]),
+                        result => result,
+                    });
                 }
             } else {
                 let columns = format!("c{:}", column);

@@ -9,6 +9,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- `INDEX` of a whole column (row 0) gives a column, and of a whole row (column 0) a row. Both were lists, which
+  `TAKE`, `ROWS` and `HSTACK` read as one row and calculations with a range as a column.
 - `MATCH`, `VLOOKUP`, `XLOOKUP` and `XMATCH` find the first of several rows that match, as in Excel. In a
   large table they could find any of them, and another one the next time. A search from last to first
   now always finds the last one.

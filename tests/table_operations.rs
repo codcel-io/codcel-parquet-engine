@@ -972,7 +972,7 @@ row 5 last column                            OK   F64(1.48)
 column beyond end                            ERR  #REF! Index: Row 5 and column 7 position does not exist for table post
 whole row                                    OK   Vec[n=6; first=String("P0001"); last=F64(0.0)]
 row beyond end                               ERR  #REF! Index: Row 99999 and column 2 position does not exist for table post
-row 0 (whole column)                         OK   Vec[n=500; first=String("Lisboa"); last=String("Braga")]
+row 0 (whole column)                         OK   Area[rows=500, cols=1; first=String("Lisboa"); last=String("Braga")]
 negative row                                 ERR  #REF! Index: Row -3 and column 2 position does not exist for table post
 row spanning shards                          OK   String("Porto")
 
