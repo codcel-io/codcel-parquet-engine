@@ -7,7 +7,6 @@
 use crate::fast_lookup::{Bound, FastQuery, Literal};
 use crate::sql_cache::SqlCache;
 use async_trait::async_trait;
-use codcel_calculation_engine::array_base::unique;
 use codcel_calculation_engine::excel_error::ExcelError;
 use codcel_calculation_engine::input::Input;
 use codcel_calculation_engine::lookup_reference_base::filter_no_match_error;
@@ -97,13 +96,16 @@ fn escape_sql_string(value: &str) -> String {
 /// Build SQL clause fragments from SqlModifiers for Parquet/DataFusion queries.
 /// Returns (order_clause, limit_clause).
 ///
-/// UNIQUE is not in the query: `DISTINCT` gives rows in any order and compares text by case (see
-/// [`unique_rows`]). It comes before the limit, so the query then has no limit either.
+/// SORT and UNIQUE are not in the query: see [`SqlModifiers::arranged`].
 fn build_parquet_modifier_clauses(
     modifiers: &SqlModifiers,
     col_list: &[String],
 ) -> (String, String) {
-    let order_clause = if let Some(ref order) = modifiers.order_by {
+    let order = modifiers
+        .order_by
+        .as_ref()
+        .filter(|_| modifiers.sorts_in_query());
+    let order_clause = if let Some(order) = order {
         let parts: Vec<String> = order
             .iter()
             .map(|&(idx, desc): &(usize, bool)| {
@@ -121,33 +123,16 @@ fn build_parquet_modifier_clauses(
         String::new()
     };
 
-    let limit_clause = if modifiers.distinct {
-        String::new()
-    } else if let Some((limit, offset)) = modifiers.limit_offset {
+    let limit = modifiers
+        .limit_offset
+        .filter(|_| modifiers.limits_in_query());
+    let limit_clause = if let Some((limit, offset)) = limit {
         format!(" LIMIT {} OFFSET {}", limit, offset)
     } else {
         String::new()
     };
 
     (order_clause, limit_clause)
-}
-
-/// Applies the UNIQUE of `modifiers`, and the limit that follows it, to a query's result.
-fn unique_rows(
-    result: Value,
-    modifiers: &SqlModifiers,
-    value_format: &ValueFormat,
-) -> Result<Value, Box<dyn Error + Send + Sync>> {
-    if !modifiers.distinct {
-        return Ok(result);
-    }
-    let unique = unique(result, Value::None, Value::None, value_format)?;
-    Ok(match (unique, modifiers.limit_offset) {
-        (Value::AreaValue(rows), Some((limit, offset))) => {
-            Value::AreaValue(rows.into_iter().skip(offset).take(limit).collect())
-        }
-        (unique, _) => unique,
-    })
 }
 
 /// The SELECT expression for an aggregate over the columns `col_list`, of the rows a FILTER returns
@@ -2155,7 +2140,7 @@ impl CodcelTable for ParquetTable {
         if let Some(result) =
             process_area_results(value_result, table_functions, input, value_format).await
         {
-            unique_rows(result, modifiers, value_format)
+            modifiers.arranged(result, value_format)
         } else if if_empty.is_empty() {
             // Excel: nothing matches and no if_empty is #CALC!
             Err(filter_no_match_error())
@@ -2262,7 +2247,7 @@ impl CodcelTable for ParquetTable {
         if let Some(result) =
             process_area_results(value_result, table_functions, input, value_format).await
         {
-            unique_rows(result, modifiers, value_format)
+            modifiers.arranged(result, value_format)
         } else {
             Err("ALL: No values found".into())
         }

@@ -266,7 +266,7 @@ async fn x_lookup_finds_the_last_and_the_nearest() {
     assert_eq!(x_lookup(&table, "aa", "c4", (-1, 1)).await, "A3");
 }
 
-/// The table `T_Grid` of codcel-tests/crud-rows, with Excel's results from its `saved.tsv`.
+/// The table `T_Grid` of crud-rows, with Excel's results from its `saved.tsv`.
 #[tokio::test]
 async fn x_match_along_a_row_finds_the_nearest() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("parquet-blank-cells");
@@ -378,7 +378,7 @@ async fn counta_leaves_out_blank_text_cells() {
     }
 }
 
-/// Excel's results (codcel-tests/approximate-lookups, `WideMatch...`): the cells are not sorted.
+/// Excel's results (approximate-lookups, `WideMatch...`): the cells are not sorted.
 #[tokio::test]
 async fn approximate_lookups_need_no_order() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("parquet-blank-cells");
@@ -531,7 +531,7 @@ async fn totals_of_a_mixed_column_are_of_its_numbers() {
     }
 }
 
-/// Excel's results (codcel-tests/mixed-columns, `By...`), with 007 read as a number.
+/// Excel's results (mixed-columns, `By...`), with 007 read as a number.
 #[tokio::test]
 async fn a_condition_on_a_mixed_column_compares_by_type() {
     let table = mixed("conditions").await;
